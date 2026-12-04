@@ -46,6 +46,21 @@ pub fn schema() -> Value {
                 }
             },
             {
+                // 只读的存储浏览页：数据来自 /api/storage/list，没有任何表单字段。
+                // virtual 标记让它不参与配置读写 —— 否则 normalizeBusiness 会给
+                // config.yaml 塞一个空的 browser: {}，既污染配置又毫无意义。
+                "key": "browser",
+                "title": "存储浏览",
+                "tab_label": "浏览",
+                "subtitle": "浏览 AList / OpenList 上的目录结构、文件大小与修改时间；在关联任务的目录下可直接触发该目录的生成与同步",
+                "item_label": "存储浏览",
+                "single": true,
+                "addable": false,
+                "removable": false,
+                "widget": "browser",
+                "virtual": true
+            },
+            {
                 "key": "media_servers",
                 "title": "媒体服务器",
                 "subtitle": "Jellyfin / Emby 连接信息；下方是依赖这些服务器的媒体库海报任务",
@@ -135,8 +150,8 @@ pub fn schema() -> Value {
                     { "key": "id", "label": "任务 ID", "kind": "text", "required": true, "placeholder": "动漫", "help": "用于日志与智能保护状态文件，需唯一" },
                     { "key": "cron", "label": "Cron 表达式", "kind": "cron", "nullable": true, "placeholder": "0 0 20 * * *", "help": "6 段：秒 分 时 日 月 周；可点「随机」生成每天 00:00–23:59 内的随机时刻；留空表示不参与调度" },
                     { "key": "alist", "label": "AList 客户端", "kind": "select", "required": true, "options_from": "alist" },
-                    { "key": "source_dir", "label": "扫描目录", "kind": "alist_path", "required": true, "placeholder": "/ani", "alist_ref": "alist", "help": "点「浏览」直接从 AList 已有目录中选择" },
-                    { "key": "target_dir", "label": "输出目录", "kind": "text", "required": true, "placeholder": "/media/ani", "help": "本地 .strm 与伴生文件输出位置" },
+                    { "key": "source_dir", "label": "扫描目录", "kind": "alist_path", "required": true, "placeholder": "/ani", "alist_ref": "alist", "help": "点「浏览」直接从 AList 已有目录中选择；任务之间不能相同或父子嵌套，否则无法按路径唯一确定任务" },
+                    { "key": "target_dir", "label": "输出目录", "kind": "text", "required": true, "placeholder": "/media/ani", "help": "本地 .strm 与伴生文件输出位置；同一目录只能归属一个任务，且不能与其它任务的输出目录互相包含" },
                     { "key": "flatten_mode", "label": "平铺模式", "kind": "bool", "help": "所有 .strm 输出到同一级目录，且不下载伴生文件" },
                     { "key": "overwrite", "label": "覆盖已存在文件", "kind": "bool" },
                     { "key": "dir_time_check", "label": "目录时间检查", "kind": "bool", "help": "开启后仅当远端目录的修改时间晚于本地目录时才扫描其子目录；若文件已更新但仍被跳过，请取消本选项" }
@@ -174,7 +189,7 @@ pub fn schema() -> Value {
                     { "key": "id", "label": "任务 ID", "kind": "text", "required": true, "placeholder": "新番追更" },
                     { "key": "cron", "label": "Cron 表达式", "kind": "cron", "nullable": true, "placeholder": "0 20 12 * * *", "help": "6 段：秒 分 时 日 月 周；可点「随机」生成每天随机时刻" },
                     { "key": "alist", "label": "AList 客户端", "kind": "select", "required": true, "options_from": "alist", "help": "需要管理员权限的 AList 客户端" },
-                    { "key": "target_dir", "label": "挂载路径", "kind": "alist_path", "required": true, "placeholder": "/Anime", "alist_ref": "alist", "help": "UrlTree 存储器挂载路径，不存在时自动创建；可点「浏览」参考已有目录" },
+                    { "key": "target_dir", "label": "挂载路径", "kind": "alist_path", "required": true, "placeholder": "/Anime", "alist_ref": "alist", "help": "UrlTree 存储器挂载路径，不存在时自动创建；多个追番任务可以共用同一路径，但请错开执行时间，避免并发时整份结构互相覆盖" },
                     { "key": "source.source_url", "label": "目录数据源", "kind": "text", "required": true, "placeholder": "https://aniopen.an-i.workers.dev" },
                     { "key": "source.rss_url", "label": "RSS 地址", "kind": "text", "required": true, "placeholder": "https://api.ani.rip/ani-download.xml" },
                     { "key": "update.mode", "label": "更新模式", "kind": "select", "required": true, "options": [
@@ -412,6 +427,31 @@ mod tests {
         assert!(
             task_fields.iter().all(|field| field["key"] != "strm_ext"),
             "任务表单不应再出现 strm_ext"
+        );
+    }
+
+    /// 「存储浏览」是纯前端只读页：必须作为顶级导航项存在，且不参与配置读写。
+    ///
+    /// 一旦漏掉 `virtual`，前端 normalizeBusiness 会给 config.yaml 补一个空的
+    /// `browser: {}`，既污染配置又会在保存时推进版本号。
+    #[test]
+    fn storage_browser_section_is_readonly() {
+        let schema = schema();
+        let sections = schema["sections"].as_array().expect("sections");
+        let section = sections
+            .iter()
+            .find(|section| section["key"] == "browser")
+            .expect("缺少存储浏览分区");
+
+        assert_eq!(section["widget"], "browser");
+        assert_eq!(section["virtual"], true, "浏览页不应参与配置读写");
+        assert_eq!(section["single"], true);
+        assert_eq!(section["addable"], false);
+        assert_eq!(section["removable"], false);
+        assert!(section.get("parent").is_none(), "应作为顶级导航项");
+        assert!(
+            section["fields"].as_array().is_none(),
+            "浏览页没有表单字段，不应进入单值/列表渲染分支"
         );
     }
 }

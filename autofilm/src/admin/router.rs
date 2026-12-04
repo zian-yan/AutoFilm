@@ -1,6 +1,10 @@
-use std::{net::IpAddr, sync::mpsc as std_mpsc, time::Duration};
+use std::{
+    net::IpAddr,
+    sync::{Arc, mpsc as std_mpsc},
+    time::Duration,
+};
 
-use alist::models::fs::FsListReq;
+use alist::{Client, models::fs::FsListReq};
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -11,7 +15,7 @@ use crate::{
     },
     config::Config,
     mediawarp,
-    schedule::RegisteredTask,
+    schedule::{MODULE_ALIST2STRM, RegisteredTask},
     web_config::WebConfig,
 };
 
@@ -121,6 +125,8 @@ pub fn dispatch(ctx: &AdminContext, request: &Request) -> Response {
         ("POST", "/api/run-all") => run_all_handler(ctx, request),
         ("POST", "/api/task-log") => task_log_handler(request),
         ("POST", "/api/browse") => browse_handler(ctx, request),
+        ("POST", "/api/storage/list") => storage_list_handler(ctx, request),
+        ("POST", "/api/storage/run") => storage_run_handler(ctx, request),
         ("POST", "/api/logout") => logout_handler(ctx, request),
         ("POST", "/api/reload") => reload_handler(ctx),
         ("GET", "/api/mediawarp/preview") => mediawarp_preview_handler(ctx),
@@ -501,21 +507,9 @@ fn browse_handler(ctx: &AdminContext, request: &Request) -> Response {
 
     let path = normalize_alist_path(body.get("path").and_then(Value::as_str).unwrap_or("/"));
 
-    let client = {
-        let clients = ctx
-            .alist_clients
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        clients.get(&alist_id).map(|(client, _)| client.clone())
-    };
-
-    let Some(client) = client else {
-        return Response::json(
-            404,
-            &json!({
-                "message": format!("AList 客户端「{alist_id}」尚未就绪，请先保存配置"),
-            }),
-        );
+    let client = match ready_alist_client(ctx, &alist_id) {
+        Ok(client) => client,
+        Err(response) => return response,
     };
 
     let request_path = path.clone();
@@ -564,6 +558,268 @@ fn browse_handler(ctx: &AdminContext, request: &Request) -> Response {
             "entries": entries,
         }),
     )
+}
+
+/// 取一个已经登录好的 AList 客户端。
+///
+/// 面板不保存也不传递账号密码：客户端由调度器在配置生效时创建好，这里只取现成的
+/// 句柄。未就绪（比如刚改完配置还没保存）时返回可直接回给前端的 404。
+fn ready_alist_client(
+    ctx: &AdminContext,
+    alist_id: &str,
+) -> std::result::Result<Arc<Client>, Response> {
+    let client = {
+        let clients = ctx
+            .alist_clients
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        clients.get(alist_id).map(|(client, _)| client.clone())
+    };
+
+    client.ok_or_else(|| {
+        Response::json(
+            404,
+            &json!({
+                "message": format!("AList 客户端「{alist_id}」尚未就绪，请先保存配置"),
+            }),
+        )
+    })
+}
+
+/// 存储浏览页的数据源：列出一个目录下的**全部**条目（目录 + 文件）。
+///
+/// 与 `/api/browse`（目录选择器，只回子目录）刻意分开：浏览页要展示文件大小与
+/// 修改时间，不能把文件过滤掉。请求体：`{"alist": "客户端 ID", "path": "/目录",
+/// "refresh": false}`。
+///
+/// `refresh=true` 只由「刷新」按钮触发：它会绕过 AList 的目录缓存、真实回源，
+/// 在网盘上可能要几秒；日常翻目录走缓存，保证浏览是流畅的。
+fn storage_list_handler(ctx: &AdminContext, request: &Request) -> Response {
+    let body = match request.json_body() {
+        Ok(body) => body,
+        Err(message) => return Response::text(400, message),
+    };
+
+    let alist_id = body
+        .get("alist")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if alist_id.is_empty() {
+        return Response::json(
+            400,
+            &json!({ "message": "请求体需要 alist（AList 客户端 ID）" }),
+        );
+    }
+
+    let path = normalize_alist_path(body.get("path").and_then(Value::as_str).unwrap_or("/"));
+    let refresh = body
+        .get("refresh")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let client = match ready_alist_client(ctx, &alist_id) {
+        Ok(client) => client,
+        Err(response) => return response,
+    };
+
+    let request_path = path.clone();
+    let listing = ctx.handle.block_on(async move {
+        let req = if refresh {
+            FsListReq::all_refreshed(request_path)
+        } else {
+            FsListReq::all(request_path)
+        };
+        match tokio::time::timeout(BROWSE_TIMEOUT, client.fs_list(req)).await {
+            Ok(result) => result.map_err(|err| err.to_string()),
+            Err(_) => Err("请求 AList 目录超时，请稍后重试".to_string()),
+        }
+    });
+
+    let listing = match listing {
+        Ok(listing) => listing,
+        Err(message) => {
+            return Response::json(
+                502,
+                &json!({ "message": format!("读取目录失败：{}", humanize_fetch_error(message)) }),
+            );
+        }
+    };
+
+    // 目录在前、同类按名称排序；前端还会按用户选择再排一次（正序 / 倒序），
+    // 这里保证首次响应就是稳定的顺序。
+    let mut rows: Vec<(bool, String, String, i64, i64)> = listing
+        .content
+        .into_iter()
+        .map(|item| item.object)
+        .map(|object| {
+            let child = join_alist_path(&path, &object.name);
+            (
+                object.is_dir,
+                object.name,
+                child,
+                object.size.max(0),
+                object.modified.timestamp(),
+            )
+        })
+        .collect();
+    rows.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.to_lowercase().cmp(&right.1.to_lowercase()))
+    });
+
+    let entries: Vec<Value> = rows
+        .into_iter()
+        .map(|(is_dir, name, child, size, modified)| {
+            json!({
+                "name": name,
+                "path": child,
+                "is_dir": is_dir,
+                "size": size,
+                // 秒级时间戳：由浏览器按本地时区格式化；零值（Go 的 0001-01-01）
+                // 前端会显示成 —，不假装它是个有效时间。
+                "modified": modified,
+            })
+        })
+        .collect();
+
+    Response::json(
+        200,
+        &json!({
+            "alist": alist_id,
+            "path": path,
+            "parent": parent_alist_path(&path),
+            "refreshed": refresh,
+            "entries": entries,
+        }),
+    )
+}
+
+/// 规范化浏览页传来的远端目录路径：补前导 `/`、合并重复 `/`、去尾 `/`。
+fn normalize_browse_path(raw: &str) -> String {
+    let segments: Vec<&str> = raw.split('/').filter(|part| !part.is_empty()).collect();
+    format!("/{}", segments.join("/"))
+}
+
+/// `path` 是否等于 `root` 或位于其下（按路径段比较，避免 `/a2` 误匹配 `/a`）。
+fn browse_path_under(path: &str, root: &str) -> bool {
+    let path = normalize_browse_path(path);
+    let root = normalize_browse_path(root);
+    if root == "/" {
+        return true;
+    }
+    path == root || path.starts_with(&format!("{root}/"))
+}
+
+/// 从存储浏览页触发某个任务的子树运行。
+///
+/// 前端只传 `alist` 与 `path`；这里从**当前生效配置**重新匹配任务，不信任任何
+/// 前端带来的任务 ID。配置已禁止源路径重复 / 嵌套，因此正常配置下匹配唯一。
+fn storage_run_handler(ctx: &AdminContext, request: &Request) -> Response {
+    let body = match request.json_body() {
+        Ok(body) => body,
+        Err(message) => return Response::text(400, message),
+    };
+    let alist_id = body
+        .get("alist")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let raw_path = body.get("path").and_then(Value::as_str).unwrap_or_default();
+    if alist_id.is_empty() {
+        return Response::json(
+            400,
+            &json!({ "message": "请求体需要 alist（AList 客户端 ID）" }),
+        );
+    }
+    if !raw_path.starts_with('/') {
+        return Response::json(
+            400,
+            &json!({ "message": "目录路径必须是 AList 上的绝对路径，以 `/` 开头" }),
+        );
+    }
+    let path = normalize_browse_path(raw_path);
+
+    // 先确认客户端已就绪，给出比「任务不存在」更准确的提示。
+    if let Err(response) = ready_alist_client(ctx, &alist_id) {
+        return response;
+    }
+
+    let matches: Vec<String> = ctx.store.with_config(|config| {
+        config
+            .alist2strm_tasks
+            .iter()
+            .filter(|task| task.alist == alist_id && browse_path_under(&path, &task.source_dir))
+            .map(|task| task.id.clone())
+            .collect()
+    });
+    let Some(task_id) = matches.first() else {
+        return Response::json(
+            404,
+            &json!({
+                "message": format!("目录「{path}」没有关联的 Alist2Strm 任务"),
+            }),
+        );
+    };
+    if matches.len() > 1 {
+        return Response::json(
+            409,
+            &json!({
+                "message": format!("目录「{path}」匹配到多个任务（{}），请检查任务的源路径配置", matches.join("、")),
+            }),
+        );
+    }
+
+    let run_dir = {
+        let registry = ctx.runners.lock().unwrap_or_else(|err| err.into_inner());
+        registry
+            .get(MODULE_ALIST2STRM, task_id)
+            .and_then(|task| task.run_dir)
+    };
+    let Some(task) = run_dir else {
+        return Response::json(
+            400,
+            &json!({
+                "message": format!("任务「{task_id}」未启用子树运行，请重新保存配置后重试"),
+            }),
+        );
+    };
+
+    let dir = path.clone();
+    let triggered = task_id.clone();
+    ctx.handle.spawn(async move {
+        task(dir).await;
+    });
+
+    Response::json(
+        202,
+        &json!({
+            "message": format!("已触发任务「{triggered}」运行目录：{path}"),
+            "task_id": triggered,
+            "path": path,
+        }),
+    )
+}
+
+/// 把 AList 客户端的底层传输错误收敛成一句用户能看懂的话。
+///
+/// 客户端报错形如 `http error: error sending request for url (http://...)`，直接丢给
+/// 面板既难读，也把内网地址暴露到了界面上。这里只把「连不上」这一类换成人话，
+/// 其它错误（例如上游返回的业务错误）原样保留，方便排障。
+fn humanize_fetch_error(message: String) -> String {
+    let lower = message.to_lowercase();
+    if lower.contains("error sending request")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("timed out")
+    {
+        return "无法连接到 AList，请检查服务器地址与网络是否可达".to_string();
+    }
+    message
 }
 
 /// 规范化 AList 路径：补前导 `/`、去掉多余尾部 `/`。
@@ -673,6 +929,21 @@ mod tests {
         let http = request("127.0.0.1", &[("x-forwarded-proto", "http")]);
         assert!(!is_https(&http));
         assert!(!is_https(&request("127.0.0.1", &[])));
+    }
+
+    /// 存储浏览页的子树触发：路径比较必须按路径段，不能按裸字符串前缀。
+    #[test]
+    fn storage_run_path_matching() {
+        assert_eq!(normalize_browse_path("/媒体库/动漫//"), "/媒体库/动漫");
+        assert_eq!(normalize_browse_path(""), "/");
+        assert!(browse_path_under(
+            "/媒体库/动漫/86 -不存在的战区",
+            "/媒体库/动漫"
+        ));
+        assert!(browse_path_under("/媒体库/动漫", "/媒体库/动漫/"));
+        assert!(!browse_path_under("/媒体库/动漫2", "/媒体库/动漫"));
+        assert!(!browse_path_under("/媒体库", "/媒体库/动漫"));
+        assert!(browse_path_under("/任意", "/"));
     }
 }
 

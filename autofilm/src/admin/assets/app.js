@@ -125,6 +125,7 @@ const ICON_PATHS = {
   'file-text': ['M7 3.5h7l4 4v13H7z', 'M14 3.5v4h4', 'M10 12h6', 'M10 15.5h6'],
   terminal: ['M4 5.5h16v13H4z', 'M7.5 10l2.5 2-2.5 2', 'M12.5 14h4'],
   close: ['M6 6l12 12', 'M18 6 6 18'],
+  copy: ['M9.5 9.5h9v9h-9z', 'M5.5 15.5v-9h9'],
   logout: ['M14 4.5H5.5v15H14', 'M11.5 12h9', 'M17.5 8.5 21 12l-3.5 3.5'],
 };
 
@@ -263,6 +264,9 @@ function sectionData(section) {
 function normalizeBusiness(config) {
   const next = config || {};
   for (const section of businessSections()) {
+    // 虚拟分区（如「存储浏览」）是纯前端页面：它的数据来自接口，不属于配置。
+    // 这里跳过，否则每轮保存都会往 config.yaml 塞一个空的 browser: {}。
+    if (section.virtual) continue;
     const value = next[section.key];
     if (section.single) {
       next[section.key] = value && typeof value === 'object' ? value : {};
@@ -634,6 +638,8 @@ function render() {
 function renderSection(container, section, heading) {
   if (section.widget === 'mediawarp') {
     renderMediaWarpSection(container, section, heading);
+  } else if (section.widget === 'browser') {
+    renderBrowserSection(container, section, heading);
   } else if (section.single) {
     renderSingleSection(container, section, heading);
   } else {
@@ -1272,6 +1278,471 @@ async function importMediaWarp() {
   } catch (err) {
     toast('error', `导入失败：${err.message}`);
   }
+}
+
+/* ---------------- 渲染：存储浏览（只读） ---------------- */
+
+/**
+ * 浏览页的状态：切到别的分区再回来时保留「看的是哪个存储、哪一层目录」。
+ *
+ * 只放内存，不写 localStorage —— 浏览位置属于临时上下文，刷新页面回到根目录
+ * 反而是可预期的行为。
+ */
+const browserState = {
+  alist: '',
+  path: '/',
+  parent: null,
+  entries: [],
+  keyword: '',
+  sortDesc: false,
+  loading: false,
+  /** 是否已经发过请求：避免每次 render 都重新拉一遍同一个目录。 */
+  loaded: false,
+  error: '',
+  /** 请求序号：切目录 / 切存储时用它丢弃已经过期的响应。 */
+  seq: 0,
+  /** 「运行任务」是否处于触发 / 冷却中，防止连点。 */
+  running: false,
+  runSeq: 0,
+};
+
+/** 浏览页当前挂载的 DOM 引用；整页重绘时整体替换。 */
+let browserView = null;
+
+/** 存储下拉的选项：直接取配置里的 AList 客户端，未保存的改动也能看到。 */
+function browserStorages() {
+  const items = Array.isArray(state.config && state.config.alist) ? state.config.alist : [];
+  return items
+    .map((item) => String(item.id || '').trim())
+    .filter((id) => id)
+    .map((id) => ({ value: id, label: id }));
+}
+
+/** 当前目录是否位于给定源路径之内（按路径段比较，避免 `/a2` 误匹配 `/a`）。 */
+function browserPathUnder(path, root) {
+  const parts = (value) =>
+    String(value || '')
+      .split('/')
+      .filter((part) => part);
+  const current = parts(path);
+  const base = parts(root);
+  if (base.length === 0) return true;
+  if (current.length < base.length) return false;
+  return base.every((part, index) => current[index] === part);
+}
+
+/**
+ * 当前目录关联的任务：必须匹配当前存储，且路径等于或位于任务源路径之下。
+ *
+ * 配置已禁止任务的源路径重复或父子嵌套，因此正常情况只会命中一个；命中多个
+ * 时不显示按钮，让服务端也不会收到有歧义的请求。
+ */
+function browserMatchingTask() {
+  const st = browserState;
+  const tasks = Array.isArray(state.config && state.config.alist2strm_tasks)
+    ? state.config.alist2strm_tasks
+    : [];
+  const matches = tasks.filter(
+    (task) =>
+      String(task.alist || '').trim() === st.alist &&
+      browserPathUnder(st.path, task.source_dir),
+  );
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/** 字节数 → `1.2 GB`；目录不显示体积，调用方自己跳过。 */
+function formatBytes(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value <= 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let size = value;
+  let unit = 0;
+  while (size >= 1024 && unit + 1 < units.length) {
+    size /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${Math.round(size)} B` : `${size.toFixed(1)} ${units[unit]}`;
+}
+
+/** 远端秒级时间戳 → 本地时间 `2026/2/5 10:42:30`；零值（Go 的 0001-01-01）显示为 —。 */
+function formatRemoteTime(seconds) {
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value <= 0) return '—';
+  const date = new Date(value * 1000);
+  if (Number.isNaN(date.getTime())) return '—';
+  const pad = (input) => String(input).padStart(2, '0');
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/** 同上的日期部分（窄屏用）：`2026/2/5`。 */
+function formatRemoteDate(seconds) {
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value <= 0) return '—';
+  const date = new Date(value * 1000);
+  if (Number.isNaN(date.getTime())) return '—';
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
+}
+
+/**
+ * 存储浏览分区。
+ *
+ * 只做「看」：列目录、进子目录、回上级、按名称搜索与排序、复制路径。页面上没有任何
+ * 写操作，因此不需要保存按钮，也不会让配置进入 dirty 状态。
+ */
+function renderBrowserSection(container, section, heading) {
+  const wrapper = element('section', 'card');
+  const body = element('div', 'card-body padded');
+  const storages = browserStorages();
+
+  const select = document.createElement('select');
+  select.className = 'select browser-storage';
+  select.setAttribute('aria-label', '选择存储');
+  for (const item of storages) {
+    const option = document.createElement('option');
+    option.value = item.value;
+    option.textContent = item.label;
+    select.appendChild(option);
+  }
+  // 记住上次看的是哪个存储；它被删掉时回到第一个并重置到根目录。
+  if (!storages.some((item) => item.value === browserState.alist)) {
+    browserState.alist = storages.length ? storages[0].value : '';
+    browserState.path = '/';
+    browserState.parent = null;
+    browserState.entries = [];
+    browserState.loaded = false;
+  }
+  select.value = browserState.alist;
+  select.disabled = storages.length === 0;
+  select.title = heading || section.item_label;
+  select.addEventListener('change', () => {
+    browserState.alist = select.value;
+    browserState.path = '/';
+    browserState.parent = null;
+    browserState.keyword = '';
+    browserState.entries = [];
+    loadBrowser(false);
+  });
+
+  // 第一行：存储下拉 + 上一级 + 面包屑 + 统计 + 右上角两个只读动作。
+  // 卡片不再重复页面标题，这一行本身就是这个页面的「工具条」。
+  const bar = element('div', 'browser-bar');
+  bar.appendChild(select);
+  const up = iconButton('browser-up', 'chevron-up', '上一级', () => {
+    if (browserState.parent) navigateBrowser(browserState.parent);
+  });
+  bar.appendChild(up);
+  const crumbs = element('nav', 'browser-crumbs');
+  crumbs.setAttribute('aria-label', '当前路径');
+  bar.appendChild(crumbs);
+  const count = element('span', 'browser-count', '');
+  bar.appendChild(count);
+  // 两个动作收在一个容器里：窄屏换行时它们一起贴右边，不会各自散落。
+  const actions = element('div', 'browser-actions');
+  const refresh = iconButton('browser-action', 'refresh', '刷新目录（绕过缓存）', () =>
+    loadBrowser(true),
+  );
+  actions.appendChild(refresh);
+  const copy = iconButton('browser-action', 'copy', '复制当前路径', () => copyBrowserPath());
+  actions.appendChild(copy);
+  bar.appendChild(actions);
+  body.appendChild(bar);
+
+  // 第二行：目录内搜索（纯前端过滤，不发请求）+ 当前目录的运行入口。
+  const toolbar = element('div', 'browser-toolbar');
+  const search = document.createElement('input');
+  search.type = 'search';
+  search.className = 'input browser-search';
+  search.placeholder = '搜索当前目录…';
+  search.setAttribute('aria-label', '搜索当前目录');
+  search.value = browserState.keyword;
+  search.addEventListener('input', () => {
+    browserState.keyword = search.value;
+    renderBrowserRows();
+  });
+  toolbar.appendChild(search);
+  const runTask = button('btn btn-primary btn-small browser-run', '运行任务', 'play', () =>
+    triggerBrowserRun(),
+  );
+  runTask.classList.add('is-hidden');
+  toolbar.appendChild(runTask);
+  toolbar.appendChild(element('span', 'browser-hint', '仅生成本地 strm，不改动远端文件'));
+  body.appendChild(toolbar);
+
+  // 第三部分：名称 / 大小 / 修改时间。名称可点击排序，目录永远排在文件前面。
+  const scroller = element('div', 'table-wrap');
+  const table = element('table', 'data-table browser-table');
+  const thead = element('thead');
+  const headRow = element('tr');
+  const nameHead = element('th', 'col-name');
+  const sort = element('button', 'browser-sort', '名称');
+  sort.type = 'button';
+  sort.title = '按名称排序';
+  sort.addEventListener('click', () => {
+    browserState.sortDesc = !browserState.sortDesc;
+    renderBrowserRows();
+  });
+  nameHead.appendChild(sort);
+  nameHead.setAttribute('aria-sort', 'ascending');
+  headRow.appendChild(nameHead);
+  headRow.appendChild(element('th', 'col-size', '大小'));
+  headRow.appendChild(element('th', 'col-time', '修改时间'));
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const tbody = element('tbody');
+  table.appendChild(tbody);
+  scroller.appendChild(table);
+  body.appendChild(scroller);
+
+  wrapper.appendChild(body);
+  container.appendChild(wrapper);
+
+  browserView = { select, refresh, copy, up, crumbs, count, search, runTask, nameHead, sort, tbody };
+  if (browserState.alist && !browserState.loaded && !browserState.loading) {
+    loadBrowser(false);
+  } else {
+    renderBrowserRows();
+  }
+}
+
+/** 进入某个目录（点击面包屑或下一级目录）。 */
+function navigateBrowser(path) {
+  browserState.path = path;
+  browserState.keyword = '';
+  if (browserView) browserView.search.value = '';
+  loadBrowser(false);
+}
+
+/**
+ * 拉取当前目录的条目。
+ *
+ * `refresh=true` 只由「刷新」按钮触发：它会绕过 AList 的目录缓存真实回源，
+ * 网盘上可能要几秒；日常翻目录走缓存，保证操作是即时的。
+ */
+async function loadBrowser(refresh) {
+  const st = browserState;
+  if (!st.alist) {
+    st.entries = [];
+    st.error = '';
+    st.loading = false;
+    st.loaded = true;
+    renderBrowserRows();
+    return;
+  }
+
+  st.seq += 1;
+  const seq = st.seq;
+  st.loading = true;
+  st.error = '';
+  renderBrowserRows();
+
+  try {
+    const response = await fetch('/api/storage/list', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
+      body: JSON.stringify({ alist: st.alist, path: st.path, refresh: Boolean(refresh) }),
+      cache: 'no-store',
+    });
+    if (redirectIfUnauthorized(response)) return;
+    const data = await response.json().catch(() => ({}));
+    // 期间已经切了目录 / 换了存储：这份响应属于过去，直接丢弃。
+    if (seq !== st.seq) return;
+    if (!response.ok) throw new Error(data.message || `读取目录失败（HTTP ${response.status}）`);
+
+    st.entries = Array.isArray(data.entries) ? data.entries : [];
+    st.path = data.path || st.path;
+    st.parent = data.parent || null;
+    if (refresh) toast('ok', `已刷新：${st.path}`);
+  } catch (err) {
+    if (seq !== st.seq) return;
+    st.entries = [];
+    st.error = err.message || '读取目录失败';
+  } finally {
+    if (seq === st.seq) {
+      st.loading = false;
+      st.loaded = true;
+      renderBrowserRows();
+    }
+  }
+}
+
+/** 复制当前路径到剪贴板（失败只提示，不打断浏览）。 */
+async function copyBrowserPath() {
+  const path = browserState.path || '/';
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) {
+      throw new Error('clipboard unavailable');
+    }
+    await navigator.clipboard.writeText(path);
+    toast('ok', `已复制路径：${path}`);
+  } catch (err) {
+    toast('warn', `复制失败，请手动选择路径：${path}`);
+  }
+}
+
+/** 表格里的占位行（空目录 / 加载中 / 出错）。colSpan 覆盖三列。 */
+function browserMessageRow(text, isError) {
+  const row = element('tr');
+  const cell = element('td', isError ? 'browser-empty is-error' : 'browser-empty', text);
+  cell.colSpan = 3;
+  row.appendChild(cell);
+  return row;
+}
+
+/** 一行条目：目录名是可点按钮，文件名是纯文本（本页不做任何文件操作）。 */
+function browserRow(entry) {
+  const row = element('tr', entry.is_dir ? 'row browser-row is-dir' : 'row browser-row');
+  const nameCell = element('td', 'cell-name');
+  const name = element(
+    entry.is_dir ? 'button' : 'span',
+    entry.is_dir ? 'browser-name is-dir' : 'browser-name is-file',
+  );
+  if (entry.is_dir) {
+    name.type = 'button';
+    name.addEventListener('click', () => navigateBrowser(entry.path));
+  }
+  name.appendChild(icon(entry.is_dir ? 'folder' : 'file-text'));
+  name.appendChild(element('span', 'browser-name-text', entry.name));
+  name.title = entry.path;
+  nameCell.appendChild(name);
+  row.appendChild(nameCell);
+  row.appendChild(element('td', 'browser-size', entry.is_dir ? '—' : formatBytes(entry.size)));
+  // 时间给两份：宽屏带秒，窄屏只留日期。用 CSS 切换，不依赖 JS 监听窗口尺寸。
+  const timeCell = element('td', 'browser-time');
+  timeCell.appendChild(element('span', 'browser-time-full', formatRemoteTime(entry.modified)));
+  timeCell.appendChild(element('span', 'browser-time-short', formatRemoteDate(entry.modified)));
+  row.appendChild(timeCell);
+  return row;
+}
+
+/**
+ * 触发当前目录的子树运行。
+ *
+ * 服务端会用自己的生效配置再匹配一次任务并校验路径边界；这里只做按钮反馈。
+ * 接口按 202 立即返回，真正的生成/清理在同一任务的日志里查看。
+ */
+async function triggerBrowserRun() {
+  const task = browserMatchingTask();
+  if (!task || browserState.running) return;
+
+  const st = browserState;
+  st.runSeq += 1;
+  const seq = st.runSeq;
+  st.running = true;
+  renderBrowserRows();
+
+  try {
+    const response = await fetch('/api/storage/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
+      body: JSON.stringify({ alist: st.alist, path: st.path }),
+      cache: 'no-store',
+    });
+    if (redirectIfUnauthorized(response)) return;
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.message || `触发失败（HTTP ${response.status}）`);
+    toast('ok', data.message || `已触发任务「${task.id}」`);
+  } catch (err) {
+    toast('error', err.message || '触发运行失败');
+  } finally {
+    // 冷却 1.5s：202 返回很快，没有这段禁用会看不出"已点击"，也容易连点。
+    setTimeout(() => {
+      if (st.runSeq === seq) {
+        st.running = false;
+        renderBrowserRows();
+      }
+    }, 1500);
+  }
+}
+
+/** 重绘动态部分：面包屑、统计、排序指示、表格。搜索框不重建，焦点不丢。 */
+function renderBrowserRows() {
+  const view = browserView;
+  if (!view) return;
+  const st = browserState;
+
+  // 面包屑：根 + 每一级，点任意一级直接回跳。
+  view.crumbs.textContent = '';
+  const segments = String(st.path || '/')
+    .split('/')
+    .filter(Boolean);
+  const root = element('button', segments.length ? 'browser-crumb' : 'browser-crumb is-current', '/');
+  root.type = 'button';
+  root.addEventListener('click', () => navigateBrowser('/'));
+  view.crumbs.appendChild(root);
+  let accumulated = '';
+  segments.forEach((segment, index) => {
+    accumulated += `/${segment}`;
+    const target = accumulated;
+    view.crumbs.appendChild(element('span', 'browser-sep', '/'));
+    const isCurrent = index === segments.length - 1;
+    const crumb = element('button', isCurrent ? 'browser-crumb is-current' : 'browser-crumb', segment);
+    crumb.type = 'button';
+    crumb.title = target;
+    crumb.addEventListener('click', () => navigateBrowser(target));
+    view.crumbs.appendChild(crumb);
+  });
+
+  const hasStorages = browserStorages().length > 0;
+  const task = browserMatchingTask();
+  view.up.disabled = !st.parent;
+  view.copy.disabled = !st.alist;
+  view.refresh.disabled = !st.alist || st.loading;
+  // 按钮只在「当前存储 + 当前路径」唯一命中一个任务时出现。
+  view.runTask.classList.toggle('is-hidden', !task);
+  view.runTask.disabled = !task || st.loading || st.running;
+  view.runTask.title = task ? `运行任务「${task.id}」：处理当前目录及子目录` : '';
+  view.runTask.lastChild.textContent = st.running ? '已触发…' : '运行任务';
+
+  const keyword = st.keyword.trim().toLowerCase();
+  const matched = keyword
+    ? st.entries.filter((entry) => String(entry.name).toLowerCase().includes(keyword))
+    : st.entries.slice();
+  // 目录恒在前；同级按名称自然排序（1 < 2 < 10），倒序只影响同级顺序。
+  matched.sort((left, right) => {
+    if (Boolean(left.is_dir) !== Boolean(right.is_dir)) return left.is_dir ? -1 : 1;
+    const order = String(left.name).localeCompare(String(right.name), 'zh-Hans-CN', {
+      numeric: true,
+      sensitivity: 'base',
+    });
+    return st.sortDesc ? -order : order;
+  });
+
+  view.sort.textContent = st.sortDesc ? '名称 ↓' : '名称 ↑';
+  view.nameHead.setAttribute('aria-sort', st.sortDesc ? 'descending' : 'ascending');
+
+  const folders = st.entries.filter((entry) => entry.is_dir).length;
+  if (!hasStorages) {
+    view.count.textContent = '';
+  } else if (keyword) {
+    view.count.textContent = `匹配 ${matched.length} / 共 ${st.entries.length} 项`;
+  } else if (st.entries.length) {
+    view.count.textContent = `${st.entries.length} 项 · ${folders} 个文件夹`;
+  } else {
+    view.count.textContent = '';
+  }
+
+  view.tbody.textContent = '';
+  if (!hasStorages) {
+    view.tbody.appendChild(
+      browserMessageRow('还没有 AList 客户端，请先在「AList 服务器」里添加并保存'),
+    );
+    return;
+  }
+  if (st.loading && !st.entries.length) {
+    view.tbody.appendChild(browserMessageRow('正在读取目录…'));
+    return;
+  }
+  if (st.error) {
+    view.tbody.appendChild(browserMessageRow(st.error, true));
+    return;
+  }
+  if (!matched.length) {
+    view.tbody.appendChild(
+      browserMessageRow(keyword ? '没有匹配的项，换个关键词试试' : '该目录为空'),
+    );
+    return;
+  }
+  for (const entry of matched) view.tbody.appendChild(browserRow(entry));
 }
 
 /* ---------------- 渲染：列表分区（表格 + 展开编辑） ---------------- */

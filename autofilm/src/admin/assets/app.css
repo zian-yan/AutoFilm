@@ -1187,6 +1187,227 @@ p {
   }
 }
 
+/* ==================== 存储浏览（只读） ==================== */
+
+/* 存储下拉：只占内容宽度。`.select` 默认 width:100%，这里用更高优先级覆盖回来，
+   否则它会把整行撑满、把后面的路径和动作挤出第二行。 */
+select.browser-storage {
+  flex: none;
+  width: auto;
+  min-width: 148px;
+  max-width: 220px;
+  height: var(--control-h-sm);
+  font-size: var(--t-label);
+}
+
+/* 第一行：存储 + 上一级 + 面包屑 + 统计 + 动作。面包屑横向滚动，长路径不撑破整行。 */
+.browser-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+  padding-bottom: var(--s-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.browser-crumbs {
+  display: flex;
+  flex: 1 1 140px;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.browser-crumbs::-webkit-scrollbar {
+  display: none;
+}
+
+.browser-crumb {
+  flex: none;
+  padding: 3px 7px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  font: inherit;
+  font-size: var(--t-caption);
+  font-weight: var(--w-medium);
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+
+.browser-crumb:hover {
+  color: var(--ink);
+  background: var(--fill);
+}
+
+.browser-crumb.is-current {
+  color: var(--ink);
+  font-weight: var(--w-semibold);
+}
+
+.browser-sep {
+  flex: none;
+  font-size: var(--t-caption);
+  color: var(--faint);
+}
+
+.browser-count {
+  flex: none;
+  margin-left: auto;
+  font-size: var(--t-caption);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* 刷新 / 复制：窄屏换行时两个图标一起靠右，不会各自散落在行首 */
+.browser-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+/* 第二行：目录内搜索 + 只读提示 */
+.browser-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  flex-wrap: wrap;
+  padding: var(--s-3) 0;
+}
+
+.browser-search {
+  flex: 1 1 240px;
+  max-width: 380px;
+  height: var(--control-h-sm);
+  font-size: var(--t-label);
+}
+
+/* 「运行任务」只在当前目录命中任务时出现，宽度跟随文案 */
+.browser-run {
+  flex: none;
+}
+
+/* 只读提示弱于内容，不与搜索框争注意力 */
+.browser-hint {
+  margin-left: auto;
+  font-size: var(--t-caption);
+  color: var(--faint);
+}
+
+.browser-table {
+  min-width: 520px;
+}
+
+/* 大小 / 修改时间是两组窄数据，靠右成列；名称列吃掉剩余宽度 */
+.browser-table .col-size,
+.browser-table .col-time {
+  width: 1%;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.browser-size,
+.browser-time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* 时间有两份文字：宽屏带秒，窄屏只留日期（由媒体查询切换，不依赖 JS） */
+.browser-time-short {
+  display: none;
+}
+
+/* 名称：目录是可点按钮（进目录），文件是纯文本（本页不做任何文件操作） */
+.browser-name {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  max-width: 100%;
+  margin: -4px -6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  font: inherit;
+  font-size: var(--t-body);
+  font-weight: var(--w-medium);
+  color: var(--body);
+  text-align: left;
+}
+
+.browser-name .icon {
+  color: var(--faint);
+}
+
+.browser-name.is-dir {
+  cursor: pointer;
+  transition:
+    color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease);
+}
+
+.browser-name.is-dir .icon {
+  color: var(--accent);
+}
+
+.browser-name.is-dir:hover {
+  color: var(--accent-ink);
+  background: var(--accent-tint);
+}
+
+.browser-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 名称单元格允许被压缩：长文件名靠省略号收敛，而不是把整张表撑宽 */
+.browser-table .cell-name {
+  overflow: hidden;
+}
+
+/* 表头的名称排序开关：视觉上仍是表头文字，只是变成了可点 */
+.browser-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease);
+}
+
+.browser-sort:hover {
+  color: var(--ink);
+}
+
+/* 空状态 / 加载中 / 出错：撑满行宽并居中，长文案允许换行 */
+.data-table .browser-empty {
+  height: auto;
+  padding: 56px var(--s-4);
+  color: var(--muted);
+  text-align: center;
+  white-space: normal;
+}
+
+.data-table .browser-empty.is-error {
+  color: var(--danger);
+}
+
 /* ==================== 表单（填充式控件） ==================== */
 
 .editor-grid {
@@ -2162,6 +2383,70 @@ p {
 
   .data-table {
     min-width: 620px;
+  }
+
+  /* 浏览页：手机上只保留「名称 + 修改时间」。体积是三项里价值最低的一项，
+     砍掉它之后表格不必再横向滚动。
+     固定表格布局 + 给时间列一个确定宽度，名称列才会老实截断、不把时间挤出屏幕。 */
+  .browser-table {
+    min-width: 0;
+    table-layout: fixed;
+  }
+
+  .browser-table .col-time,
+  .browser-table .browser-time {
+    width: 96px;
+    /* 最后一列贴齐卡片内边距：省下的 16px 正好给日期用 */
+    padding-right: 0;
+    font-size: 13px;
+  }
+
+  .browser-actions {
+    margin-left: auto;
+  }
+
+  /* 路径只占必要宽度，让「统计 + 动作」和它挤在同一行，少一行空白 */
+  .browser-crumbs {
+    flex: 1 1 40px;
+  }
+
+  .browser-count {
+    font-size: 12px;
+  }
+
+  .browser-table .col-size,
+  .browser-size {
+    display: none;
+  }
+
+  /* 时间只留日期：390px 上「2026/2/5 10:42:30」会把名称列挤到看不见 */
+  .browser-time-full {
+    display: none;
+  }
+
+  .browser-time-short {
+    display: inline;
+  }
+
+  .browser-hint {
+    display: none;
+  }
+
+  /* 窄屏下运行按钮独占一行并抬高到 44px，避免和搜索框挤在一起误触 */
+  .browser-run {
+    flex: 1 1 100%;
+    height: 44px;
+  }
+
+  /* 窄屏：存储下拉独占一行，路径与动作落到第二行，避免挤成一团 */
+  select.browser-storage {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+
+  .browser-action {
+    width: 38px;
+    height: 38px;
   }
 
   .data-table th,
