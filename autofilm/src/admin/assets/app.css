@@ -1,33 +1,41 @@
 /*
- * AutoFilm 管理控制台 —— "Apple System" 视觉
+ * AutoFilm 管理控制台 —— "Apple Glass" 视觉
  * ============================================================
  *
- * 参考 macOS 系统设置 / iOS 分组列表 / apple.com 的排版语言，用「系统质感」而非
- * 装饰性特效建立层级：中性灰阶承担结构，系统蓝只标记可操作与当前状态。
+ * 参考 apple.com / macOS 系统设置 / visionOS 的材质语言：界面由「半透明面板 +
+ * 背景模糊」构成，层级靠材质的通透度与阴影的层次建立，而不是靠描边和色块。
+ * 中性灰阶承担结构，系统蓝只标记可操作与当前状态。
  *
  * 【层级契约】任何组件都不得越级
- *   L0 页面标题   h1        clamp(28→36) / 600 / --ink   每屏仅一个
- *   L1 分区标题   card h2   18px / 600 / --ink           每张卡片仅一个
+ *   L0 页面标题   h1        clamp(30→44) / 600 / --ink   每屏仅一个
+ *   L1 分区标题   card h2   21px / 600 / --ink           每张卡片仅一个
  *   L2 主体内容   正文/单元格/输入/按钮  15px(按钮 14px) / 400~600 / --body
  *   L3 标签       field-label / 表头     13px(表头 12px) / 600 / --muted
  *   L4 辅助       help / cell-dim / version  12~13px / 400 / --faint
- *   字号跳跃 36 → 18 → 15 → 13 → 12，L0 与 L2 相差 2.4 倍，一眼可分主次。
+ *   字号跳跃 44 → 21 → 15 → 13 → 12，L0 与 L2 相差近 3 倍，一眼可分主次。
  *
  * 【空间契约】分组间距 > 组内间距（接近原则）
- *   卡片之间 20 > 卡片头与内容 20 > 字段之间 20 > 标签与控件 8。
- *   页面四周留白 48（窄屏 24），卡片内边距 24 —— 留白本身就是 Apple 观感的一部分。
+ *   卡片之间 24 > 卡片头与内容 24 > 字段之间 20 > 标签与控件 8。
+ *   页面四周留白 56（窄屏 20），卡片内边距 28 —— 留白本身就是 Apple 观感的一部分。
  *
  * 【强调色白名单】系统蓝只允许出现在 5 处，其余一律中性色
- *   1. 当前导航项（浅色底 + 蓝字 + 细内描边，用 macOS 侧栏语言）
+ *   1. 当前导航项（淡蓝底 + 蓝字 + 细内描边，用 macOS 侧栏语言）
  *   2. 主按钮（实心胶囊）
  *   3. 输入框 / 按钮的焦点环
  *   4. 实时生效指示与"是"以外的语义状态
  *   5. 开关式选中态（复选框）
  *
- * 【形态】浅色为 Apple 官网灰白（#f5f5f7 底 / 纯白卡片 / 19px 大圆角 / 极淡描边
- *   + 双层柔阴影）；深色不是简单反色，而是 iOS 的"纯黑底 + #1c1c1e 卡片"。
- *   侧栏、遮罩、Toast 使用 backdrop-filter 毛玻璃，做出系统级的通透层次。
- *   所有类名与 DOM 结构保持不变，仅替换视觉表现。
+ * 【材质与性能】模糊是本主题最贵的属性，必须按预算使用
+ *   · 只有 4 类层带 backdrop-filter：顶栏/侧栏、卡片、弹窗、Toast。
+ *     它们数量少（每屏 1~3 个）、面积可控。
+ *   · 高频重绘区域一律不用模糊：运行日志（每 0.5s 重建 DOM）、表格行、输入框。
+ *     日志区固定为不透明纯黑，既省一次全屏模糊，也保证等宽长行的可读性。
+ *   · 窄屏把模糊半径从 20px 降到 12px：手机 GPU 上半径的成本是线性以上的。
+ *   · 三道降级：prefers-reduced-transparency、prefers-reduced-motion、
+ *     以及 @supports not (backdrop-filter) —— 全部回落到不透明表面，功能不变。
+ *
+ * 所有类名与 DOM 结构保持不变，仅替换视觉表现；滚动入场动效由 app.js 渐进增强
+ * （无 IntersectionObserver 或用户关闭动效时，内容直接可见，不会被藏起来）。
  */
 
 /* ==================== 基础令牌 ==================== */
@@ -40,8 +48,9 @@
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 
   /* 五级字号，组件只能从这里取值 */
-  --t-display: clamp(26px, 1.05rem + 1vw, 32px);
-  --t-title: 18px;
+  --t-display: clamp(30px, 1.25rem + 1.5vw, 44px);
+  --t-title: 21px;
+  --t-lead: 17px;
   --t-body: 15px;
   --t-control: 15px;
   --t-label: 13px;
@@ -64,27 +73,32 @@
   --s-5: 24px;
   --s-6: 32px;
   --s-7: 48px;
+  --s-8: 56px;
 
-  /* Apple 的大圆角：卡片 19、控件 10、胶囊 980 */
-  --r-xs: 6px;
-  --r-sm: 8px;
-  --r-md: 10px;
-  --r-lg: 14px;
-  --r-xl: 19px;
+  /* Apple 的大圆角：卡片 24、控件 12、胶囊 980 */
+  --r-xs: 8px;
+  --r-sm: 10px;
+  --r-md: 12px;
+  --r-lg: 18px;
+  --r-xl: 24px;
   --r-pill: 980px;
 
   /* iOS 转场曲线：起步快、收尾缓，是"顺滑"而非"弹跳"的来源 */
   --ease: cubic-bezier(0.32, 0.72, 0, 1);
-  --dur: 200ms;
-  --dur-fast: 130ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur: 220ms;
+  --dur-fast: 140ms;
+  --dur-slow: 520ms;
 
-  --sidebar-w: 264px;
+  --sidebar-w: 272px;
   --content-max: 1120px;
-  --control-h: 42px;
-  --control-h-sm: 34px;
+  --control-h: 44px;
+  --control-h-sm: 36px;
 
-  /* 毛玻璃统一配方 */
+  /* 毛玻璃统一配方：饱和度提升让模糊后的底色更"通透"，是 Apple 材质的关键 */
   --blur: saturate(180%) blur(20px);
+  --blur-sm: saturate(160%) blur(12px);
+  --blur-lg: saturate(180%) blur(30px);
 
   /* 运行日志固定使用终端配色，**不参与主题切换**。
      日志是等宽长文本，需要长时间逐行扫读；浅色主题的「白底深字」在这种高密度
@@ -104,16 +118,17 @@
   --log-fetch: #ffb160;
 }
 
-/* ==================== 主题：浅色（Apple 官网灰白） ==================== */
+/* ==================== 主题：浅色（Apple 官网灰白 + 玻璃） ==================== */
 
 html[data-theme="light"] {
   color-scheme: light;
 
   --paper: #f5f5f7;
+  /* 不透明表面：降级方案与需要实底的子区域（输入框、弹窗内层）使用 */
   --surface: #ffffff;
   --surface-alt: #f5f5f7;
   --surface-sunken: #f0f0f2;
-  --line: rgba(0, 0, 0, 0.09);
+  --line: rgba(0, 0, 0, 0.08);
   --line-strong: rgba(0, 0, 0, 0.16);
 
   --ink: #1d1d1f;
@@ -158,8 +173,8 @@ html[data-theme="light"] {
   --tone-6-tint: rgba(210, 60, 130, 0.1);
 
   /* 控件填充底：Apple 表单用浅灰填充而非描边 */
-  --field-bg: #f2f2f4;
-  --field-bg-hover: #eaeaec;
+  --field-bg: rgba(0, 0, 0, 0.05);
+  --field-bg-hover: rgba(0, 0, 0, 0.08);
   /* 聚焦时控件底色：浅色浮起到纯白，形成"被点亮"的层次 */
   --field-focus-bg: #ffffff;
   /* 分栏轨道：选中项自取强调色淡底，轨道只负责给出"槽"的边界 */
@@ -168,18 +183,37 @@ html[data-theme="light"] {
      否则压在这层蓝底上只有 4.28:1，不到 AA */
   --seg-tint: rgba(0, 113, 227, 0.12);
   --seg-ink: #0057b8;
-  --fill: rgba(0, 0, 0, 0.04);
-  --fill-hover: rgba(0, 0, 0, 0.07);
+  --fill: rgba(0, 0, 0, 0.045);
+  --fill-hover: rgba(0, 0, 0, 0.08);
 
-  --glass: rgba(255, 255, 255, 0.72);
-  --glass-strong: rgba(255, 255, 255, 0.9);
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 16px -10px rgba(0, 0, 0, 0.1);
-  --shadow-2: 0 2px 8px rgba(0, 0, 0, 0.06), 0 28px 64px -20px rgba(0, 0, 0, 0.26);
-  --scrim: rgba(0, 0, 0, 0.3);
+  /* 三档玻璃：通透度越低越靠前。文字对比度按最坏情况（透出背景辉光）核算 */
+  --glass: rgba(255, 255, 255, 0.62); /* 顶栏 / 侧栏：最通透 */
+  --glass-card: rgba(255, 255, 255, 0.74); /* 卡片：承载正文，不能太透 */
+  --glass-strong: rgba(255, 255, 255, 0.9); /* 弹窗 / Toast：最靠前 */
+  --glass-line: rgba(255, 255, 255, 0.7);
+  --glass-edge: rgba(0, 0, 0, 0.07);
+  /* 玻璃上沿的一线高光：让面板有"厚度"，是 visionOS 材质的标志性细节 */
+  --glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+
+  /* 层次化阴影：一层贴地、一层中距、一层远距 —— 代替描边建立高度 */
+  --shadow-1:
+    0 1px 2px rgba(0, 0, 0, 0.04),
+    0 8px 20px -10px rgba(0, 0, 0, 0.1),
+    0 28px 56px -28px rgba(0, 0, 0, 0.18);
+  --shadow-2:
+    0 2px 6px rgba(0, 0, 0, 0.06),
+    0 18px 40px -14px rgba(0, 0, 0, 0.18),
+    0 56px 104px -36px rgba(0, 0, 0, 0.34);
+  --scrim: rgba(0, 0, 0, 0.28);
   --row-hover: rgba(0, 0, 0, 0.025);
+
+  /* 环境辉光：给玻璃提供"可被模糊的内容"，否则半透明面板与纯色底无从区分 */
+  --glow-1: rgba(0, 113, 227, 0.1);
+  --glow-2: rgba(175, 82, 222, 0.08);
+  --glow-3: rgba(48, 209, 88, 0.05);
 }
 
-/* ==================== 主题：深色（iOS 纯黑 + 分组卡片） ==================== */
+/* ==================== 主题：深色（纯黑 + 玻璃分组卡片） ==================== */
 
 html[data-theme="dark"] {
   color-scheme: dark;
@@ -231,23 +265,36 @@ html[data-theme="dark"] {
   --tone-6-ink: #ff92b6;
   --tone-6-tint: rgba(255, 100, 150, 0.18);
 
-  --field-bg: #2c2c2e;
-  --field-bg-hover: #363638;
+  --field-bg: rgba(255, 255, 255, 0.1);
+  --field-bg-hover: rgba(255, 255, 255, 0.14);
   /* 深色下不能浮到 #1c1c1e（与卡片同色会"消失"），保持填充色只加环 */
   --field-focus-bg: #2c2c2e;
   /* 深色轨道用 #1c1c1e 而非半透明白：叠在纯黑页面上才看得出边界 */
-  --seg-track: #1c1c1e;
+  --seg-track: rgba(255, 255, 255, 0.1);
   --seg-tint: rgba(10, 132, 255, 0.26);
   --seg-ink: #4ca9ff;
   --fill: rgba(255, 255, 255, 0.08);
   --fill-hover: rgba(255, 255, 255, 0.13);
 
-  --glass: rgba(28, 28, 30, 0.72);
-  --glass-strong: rgba(44, 44, 46, 0.92);
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.5);
-  --shadow-2: 0 2px 10px rgba(0, 0, 0, 0.5), 0 40px 80px -24px rgba(0, 0, 0, 0.9);
-  --scrim: rgba(0, 0, 0, 0.55);
+  --glass: rgba(28, 28, 30, 0.6);
+  --glass-card: rgba(30, 30, 32, 0.68);
+  --glass-strong: rgba(44, 44, 46, 0.88);
+  --glass-line: rgba(255, 255, 255, 0.14);
+  --glass-edge: rgba(255, 255, 255, 0.1);
+  --glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+
+  --shadow-1:
+    0 1px 2px rgba(0, 0, 0, 0.5),
+    0 10px 28px -14px rgba(0, 0, 0, 0.7);
+  --shadow-2:
+    0 2px 10px rgba(0, 0, 0, 0.5),
+    0 44px 88px -28px rgba(0, 0, 0, 0.9);
+  --scrim: rgba(0, 0, 0, 0.5);
   --row-hover: rgba(255, 255, 255, 0.04);
+
+  --glow-1: rgba(10, 132, 255, 0.16);
+  --glow-2: rgba(94, 92, 230, 0.14);
+  --glow-3: rgba(48, 209, 88, 0.05);
 }
 
 /* ==================== 基础 ==================== */
@@ -266,6 +313,14 @@ body {
 
 html {
   -webkit-text-size-adjust: 100%;
+  /* 锚点 / scrollIntoView 落到字段时，给吸顶栏留出余量，标题不会被顶栏盖住 */
+  scroll-padding-top: 96px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
 }
 
 body {
@@ -281,6 +336,25 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+  /* 换主题时整页平滑过渡，避免生硬跳色 */
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+
+/* 环境辉光层：固定、不参与布局、不拦截指针。
+   用 body::before 承载而不是给 body 多个 background，是为了让 .app-shell 保持在
+   同一个层叠上下文里（弹窗 / Toast 直接挂在 body 上，z-index 语义不变）。 */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  background:
+    radial-gradient(58vmax 58vmax at 10% -12%, var(--glow-1) 0%, transparent 62%),
+    radial-gradient(50vmax 50vmax at 94% 6%, var(--glow-2) 0%, transparent 60%),
+    radial-gradient(66vmax 66vmax at 62% 112%, var(--glow-3) 0%, transparent 64%);
+  pointer-events: none;
 }
 
 ::selection {
@@ -323,6 +397,8 @@ p {
 /* ==================== 外壳与侧边栏（毛玻璃） ==================== */
 
 .app-shell {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: stretch;
   min-height: 100vh;
@@ -339,7 +415,7 @@ p {
   width: var(--sidebar-w);
   height: 100vh;
   height: 100dvh;
-  border-right: 1px solid var(--line);
+  border-right: 1px solid var(--glass-edge);
   /* macOS 侧栏的通透感：半透明底 + 饱和度提升的模糊 */
   background: var(--glass);
   backdrop-filter: var(--blur);
@@ -347,7 +423,7 @@ p {
 }
 
 .sidebar-brand {
-  padding: 26px 20px 16px;
+  padding: 30px 22px 18px;
 }
 
 .brand {
@@ -362,9 +438,9 @@ p {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 11px;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
   background: linear-gradient(160deg, #2f9bff 0%, #0071e3 55%, #0062c4 100%);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.34),
@@ -417,10 +493,10 @@ p {
   flex: none;
   align-items: center;
   width: 100%;
-  min-height: 40px;
+  min-height: 42px;
   padding: 9px 14px;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--r-sm);
   background: transparent;
   font: inherit;
   font-size: var(--t-control);
@@ -431,12 +507,17 @@ p {
   cursor: pointer;
   transition:
     color var(--dur-fast) var(--ease),
-    background var(--dur-fast) var(--ease);
+    background var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
 }
 
 .nav-item:hover {
   color: var(--ink);
   background: var(--fill);
+}
+
+.nav-item:active {
+  transform: scale(0.985);
 }
 
 /* 白名单 1：当前导航项。macOS 侧栏语言——浅色强调底 + 蓝字 + 极细内描边，
@@ -498,7 +579,7 @@ p {
   margin-top: auto;
   /* 左右都与导航项的背景块对齐（nav 的左右内边距同为 12），
      这样版本胶囊不会比上方列表看起来更靠左 */
-  padding: 14px 12px 16px;
+  padding: 14px 12px 18px;
   border-top: 1px solid var(--line);
   text-align: left;
 }
@@ -528,8 +609,8 @@ p {
 
 /* 侧栏底部按钮：淡填充圆形，明确"可点"又不喧哗 */
 .sidebar-tools .btn-icon {
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   color: var(--muted);
   background: var(--fill);
 }
@@ -570,9 +651,9 @@ p {
   flex: 1;
   width: 100%;
   min-width: 0;
-  max-width: calc(var(--content-max) + 2 * var(--s-7));
+  max-width: calc(var(--content-max) + 2 * var(--s-8));
   margin-inline: auto;
-  padding: var(--s-7) var(--s-7) 72px;
+  padding: var(--s-8) var(--s-8) 96px;
 }
 
 .page-head {
@@ -585,13 +666,13 @@ p {
 }
 
 /* L0：每屏唯一的大标题。
-   字号上限收到 32px：36px 在 Windows 上会让中文被合成加粗，压过整页层级；
-   32px + 600 才是 Apple 那种"大而不重"的观感。 */
+   Apple 的标题是"大而不重"：600 字重 + 1.1 的极紧行高 + 负字距，
+   中文在 Windows 上不会被合成加粗压过整页层级。 */
 .page-head h1 {
   font-size: var(--t-display);
   font-weight: var(--w-semibold);
-  line-height: 1.16;
-  letter-spacing: -0.018em;
+  line-height: 1.1;
+  letter-spacing: -0.022em;
   color: var(--ink);
 }
 
@@ -600,37 +681,57 @@ p {
    `overflow-wrap: anywhere` 兜底防止极长无标点文本溢出；
    `text-wrap: balance` 再让各断点之间的行宽尽量相等。 */
 .page-head p {
-  margin-top: 10px;
-  max-width: 68ch;
-  font-size: 16px;
+  margin-top: 12px;
+  max-width: 62ch;
+  font-size: var(--t-lead);
   font-weight: var(--w-normal);
   line-height: 1.5;
+  letter-spacing: -0.01em;
   color: var(--muted);
   word-break: keep-all;
   overflow-wrap: anywhere;
   text-wrap: balance;
 }
 
-/* 状态胶囊与标题首行视觉居中：标题行高 32×1.16≈37px、胶囊 28px，
-   留 5px 才能让两者"同一行"，而不是一个贴在顶上、一个掉到中间 */
+/* 状态胶囊与标题首行视觉居中：胶囊 30px，标题行高更大，
+   留 6px 才能让两者"同一行"，而不是一个贴在顶上、一个掉到中间 */
 .page-actions {
   display: flex;
   align-items: center;
   gap: var(--s-2);
   flex: none;
-  margin-top: 5px;
+  margin-top: 6px;
 }
 
-/* 分组间距 20 > 组内间距 */
+/* 分组间距 24 > 组内间距 */
 .content {
   display: flex;
   flex-direction: column;
   gap: var(--s-5);
 }
 
+/* ==================== 滚动入场（渐进增强） ==================== */
+
+/* 只有 app.js 明确开启（html.has-reveal）时才隐藏未入场元素：
+   脚本没跑、IntersectionObserver 不存在、或用户关闭动效时，内容一律直接可见。 */
+@media (prefers-reduced-motion: no-preference) {
+  html.has-reveal .reveal {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+
+  html.has-reveal .reveal.is-in {
+    opacity: 1;
+    transform: none;
+    transition:
+      opacity var(--dur-slow) var(--ease) var(--reveal-delay, 0ms),
+      transform 640ms var(--ease-out) var(--reveal-delay, 0ms);
+  }
+}
+
 /* ==================== 分栏（Segmented Control） ==================== */
 
-/* iOS 分段控件：一条浅灰轨道，选中项"浮"成表面色并带一层薄阴影。
+/* iOS 分段控件：一条浅灰轨道，选中项"浮"成强调淡底。
    不拉伸到整行 —— 它是页面内的局部切换器，不是主导航。 */
 .segmented {
   display: inline-flex;
@@ -645,7 +746,7 @@ p {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 32px;
+  min-height: 34px;
   padding: 0 18px;
   border: 0;
   border-radius: var(--r-pill);
@@ -678,17 +779,21 @@ p {
   transform: scale(0.97);
 }
 
-/* ==================== 卡片 ==================== */
+/* ==================== 卡片（玻璃面板） ==================== */
 
-/* 无粗边框、无内高光：靠"纯白浮在灰底上 + 一层极淡描边 + 双层柔阴影"分层，
-   这是 Apple 分组容器的标准做法。 */
+/* 玻璃卡片：半透明底 + 背景模糊 + 上沿一线高光 + 层次化阴影。
+   `contain: layout paint` 把重绘范围锁在卡片内：模糊层在滚动时的重算不会
+   波及整页；配合 overflow:hidden，圆角内的表格四角也不会漏出底色。 */
 .card {
   position: relative;
   overflow: hidden;
-  border: 1px solid var(--line);
+  contain: layout paint;
+  border: 1px solid var(--glass-edge);
   border-radius: var(--r-xl);
-  background: var(--surface);
-  box-shadow: var(--shadow-1);
+  background: var(--glass-card);
+  backdrop-filter: var(--blur);
+  -webkit-backdrop-filter: var(--blur);
+  box-shadow: var(--shadow-1), var(--glass-hi);
 }
 
 .card-head {
@@ -697,17 +802,16 @@ p {
   justify-content: space-between;
   gap: var(--s-4);
   flex-wrap: wrap;
-  padding: 20px var(--s-5);
+  padding: 22px 28px;
   border-bottom: 1px solid var(--line);
-  background: var(--surface);
 }
 
 /* L1：分区标题 */
 .card-head h2 {
   font-size: var(--t-title);
   font-weight: var(--w-semibold);
-  line-height: 1.3;
-  letter-spacing: -0.012em;
+  line-height: 1.25;
+  letter-spacing: -0.014em;
   color: var(--ink);
 }
 
@@ -728,7 +832,7 @@ p {
 }
 
 .card-body.padded {
-  padding: var(--s-5);
+  padding: 28px;
 }
 
 /* ==================== 按钮（胶囊） ==================== */
@@ -739,7 +843,7 @@ p {
   justify-content: center;
   gap: 6px;
   height: var(--control-h);
-  padding: 0 18px;
+  padding: 0 20px;
   border: 1px solid transparent;
   border-radius: var(--r-pill);
   background: transparent;
@@ -771,7 +875,7 @@ p {
 
 .btn-small {
   height: var(--control-h-sm);
-  padding: 0 14px;
+  padding: 0 15px;
   font-size: var(--t-label);
 }
 
@@ -779,11 +883,16 @@ p {
 .btn-primary {
   color: var(--accent-on);
   background: var(--accent-solid);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.14),
+    0 6px 16px -8px rgba(0, 113, 227, 0.55);
 }
 
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.14),
+    0 10px 22px -10px rgba(0, 113, 227, 0.7);
 }
 
 /* 次级按钮：Apple 的"灰色填充"而非描边 */
@@ -876,7 +985,7 @@ p {
 
 /* L3：表头。去背景、只留一条发丝线，让数据本身成为主角 */
 .data-table th {
-  padding: var(--s-3) var(--s-5);
+  padding: var(--s-3) 28px;
   border-bottom: 1px solid var(--line);
   background: transparent;
   font-size: var(--t-table-head);
@@ -889,8 +998,8 @@ p {
 
 /* L2：单元格 */
 .data-table td {
-  height: 55px;
-  padding: var(--s-3) var(--s-5);
+  height: 56px;
+  padding: var(--s-3) 28px;
   border-bottom: 1px solid var(--line);
   vertical-align: middle;
   font-weight: var(--w-normal);
@@ -984,8 +1093,8 @@ p {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   padding: 0;
   border: 0;
   border-radius: var(--r-pill);
@@ -1095,6 +1204,8 @@ p {
   flex-direction: column;
   gap: var(--s-2);
   min-width: 0;
+  /* 校验失败时 scrollIntoView 会用到：别让字段被吸顶栏盖住 */
+  scroll-margin-top: 120px;
 }
 
 /* L3 */
@@ -1116,7 +1227,8 @@ p {
 }
 
 /* L2：填充式输入框。静止态无边框、浅灰底；聚焦时才浮起为白底 + 系统蓝环。
-   这是 iOS 设置 / macoS 表单最典型的控件形态。 */
+   这是 iOS 设置 / macOS 表单最典型的控件形态。
+   输入框刻意不加 backdrop-filter：它随每次按键重绘，模糊会拖慢输入。 */
 .input,
 .select {
   width: 100%;
@@ -1144,12 +1256,13 @@ p {
 .select {
   appearance: none;
   padding-right: 34px;
+  /* 用 50% 定位箭头：控件高度随断点变化时不必再手改偏移 */
   background-image:
     linear-gradient(45deg, transparent 50%, var(--muted) 50%),
     linear-gradient(135deg, var(--muted) 50%, transparent 50%);
   background-position:
-    calc(100% - 17px) 19px,
-    calc(100% - 12px) 19px;
+    calc(100% - 18px) 50%,
+    calc(100% - 13px) 50%;
   background-size:
     5px 5px,
     5px 5px;
@@ -1299,6 +1412,7 @@ p {
   border-radius: var(--r-lg);
   font-size: var(--t-body);
   line-height: 1.5;
+  animation: rise-in var(--dur) var(--ease);
 }
 
 .alert ul {
@@ -1355,8 +1469,8 @@ p {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 28px;
-  padding: 0 12px;
+  height: 30px;
+  padding: 0 13px;
   border-radius: var(--r-pill);
   background: var(--fill);
   font-size: 12.5px;
@@ -1446,7 +1560,7 @@ p {
 
 /* 空状态：居中、留足呼吸空间，文案已在 JS 里给出下一步指引 */
 .empty {
-  padding: 72px var(--s-5);
+  padding: 80px var(--s-5);
   font-size: var(--t-body);
   font-weight: var(--w-normal);
   line-height: 1.6;
@@ -1454,9 +1568,10 @@ p {
   color: var(--muted);
 }
 
-/* ==================== 弹窗 ==================== */
+/* ==================== 弹窗（玻璃模态） ==================== */
 
-/* 遮罩带模糊：背景虚化 + 轻微压暗，是 macOS 模态的层次语言 */
+/* 遮罩带模糊：背景虚化 + 轻微压暗，是 macOS 模态的层次语言。
+   半径刻意小于面板本身（10px vs 30px）：遮罩铺满全屏，是整页最贵的一层模糊。 */
 .modal-mask {
   position: fixed;
   inset: 0;
@@ -1466,8 +1581,8 @@ p {
   justify-content: center;
   padding: var(--s-5);
   background: var(--scrim);
-  backdrop-filter: blur(14px) saturate(140%);
-  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(10px) saturate(140%);
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
   animation: mask-in var(--dur) var(--ease);
 }
 
@@ -1482,13 +1597,15 @@ p {
   flex-direction: column;
   width: min(600px, 100%);
   max-height: min(80vh, 720px);
-  border: 1px solid var(--line);
+  border: 1px solid var(--glass-edge);
   border-radius: var(--r-xl);
-  background: var(--surface);
-  box-shadow: var(--shadow-2);
+  background: var(--glass-strong);
+  backdrop-filter: var(--blur-lg);
+  -webkit-backdrop-filter: var(--blur-lg);
+  box-shadow: var(--shadow-2), var(--glass-hi);
   overflow: hidden;
   /* 从 0.96 放大到 1：Apple 弹窗的"落定"感，而非位移滑入 */
-  animation: modal-in 260ms var(--ease);
+  animation: modal-in 280ms var(--ease);
 }
 
 @keyframes modal-in {
@@ -1498,13 +1615,19 @@ p {
   }
 }
 
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
 .modal-head {
   display: flex;
   align-items: center;
   gap: var(--s-3);
-  padding: 20px var(--s-5);
+  padding: 20px 28px;
   border-bottom: 1px solid var(--line);
-  background: var(--surface);
 }
 
 .modal-title {
@@ -1512,7 +1635,7 @@ p {
   overflow: hidden;
   font-size: var(--t-title);
   font-weight: var(--w-semibold);
-  letter-spacing: -0.012em;
+  letter-spacing: -0.014em;
   color: var(--ink);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1538,7 +1661,6 @@ p {
   flex: 1;
   overflow: auto;
   padding: var(--s-2);
-  background: var(--surface);
   overscroll-behavior: contain;
 }
 
@@ -1547,9 +1669,8 @@ p {
   align-items: center;
   justify-content: flex-end;
   gap: var(--s-2);
-  padding: var(--s-4) var(--s-5);
+  padding: var(--s-4) 28px;
   border-top: 1px solid var(--line);
-  background: var(--surface);
 }
 
 /* 破坏性操作固定在最左：与 Apple「删除在左、确认在右」的习惯一致，避免误触 */
@@ -1613,8 +1734,7 @@ p {
 }
 
 .editor-modal-body {
-  padding: var(--s-5);
-  background: var(--surface);
+  padding: 28px;
 }
 
 /* ==================== 运行日志（固定深色终端） ==================== */
@@ -1623,8 +1743,10 @@ p {
   margin-left: auto;
 }
 
-/* 无论深浅主题，日志区一律黑底浅字。上下各留一条极淡的白线，用于在深色主题
-   的 #1c1c1e 弹窗里把这块纯黑与标题栏、按钮栏分开。 */
+/* 无论深浅主题，日志区一律黑底浅字。上下各留一条极淡的白线，用于在玻璃弹窗里
+   把这块纯黑与标题栏、按钮栏分开。
+   这里必须是不透明底、不带 backdrop-filter：日志每 0.5s 重建一次 DOM，
+   在高频重绘区域叠加模糊会直接拖垮帧率。 */
 .log-body {
   padding: 0;
   background: var(--log-bg);
@@ -1722,14 +1844,13 @@ p {
 /* ==================== MediaWarp 日志工具栏 ==================== */
 
 /* 来源分栏 + 关键词过滤 + 命中统计。夹在标题栏与黑底日志区之间：这三件都是
-   「控制」而不是「内容」，留在浅色表面里，输入框不会被终端的等宽深色样式带跑。 */
+   「控制」而不是「内容」，留在玻璃表面里，输入框不会被终端的等宽深色样式带跑。 */
 .log-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--s-2) var(--s-3);
-  padding: var(--s-3) var(--s-5);
-  background: var(--surface);
+  padding: var(--s-3) 28px;
 }
 
 /* 弹层里的分栏比页面级小一号：工具栏只有一行，32px 的胶囊会把整行撑高 */
@@ -1744,7 +1865,7 @@ p {
   flex: 1 1 220px;
   min-width: 120px;
   max-width: 360px;
-  height: 32px;
+  height: 34px;
   font-size: 13px;
 }
 
@@ -1776,18 +1897,18 @@ p {
   align-items: flex-start;
   gap: 10px;
   padding: 13px var(--s-4);
-  border: 1px solid var(--line);
-  border-radius: 16px;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--r-lg);
   background: var(--glass-strong);
   backdrop-filter: var(--blur);
   -webkit-backdrop-filter: var(--blur);
-  box-shadow: var(--shadow-2);
+  box-shadow: var(--shadow-2), var(--glass-hi);
   font-size: 14px;
   font-weight: var(--w-normal);
   line-height: 1.45;
   color: var(--body);
   pointer-events: auto;
-  animation: toast-in 260ms var(--ease);
+  animation: toast-in 280ms var(--ease);
 }
 
 .toast::before {
@@ -1837,11 +1958,14 @@ p {
     align-items: center;
     flex-wrap: wrap;
     border-right: 0;
-    border-bottom: 1px solid var(--line);
+    border-bottom: 1px solid var(--glass-edge);
+    /* 顶栏是全屏滚动时唯一常驻的模糊层：半径降一档，换来滚动时的稳定帧率 */
+    backdrop-filter: var(--blur-sm);
+    -webkit-backdrop-filter: var(--blur-sm);
   }
 
   .sidebar-brand {
-    padding: var(--s-2) var(--s-4);
+    padding: var(--s-3) var(--s-4);
   }
 
   .brand-mark {
@@ -1906,7 +2030,7 @@ p {
   }
 
   .main {
-    padding: var(--s-5) var(--s-4) 56px;
+    padding: var(--s-5) var(--s-5) 64px;
   }
 
   .page-head {
@@ -1921,8 +2045,14 @@ p {
 
 /* 手机：单列、紧凑间距、表格整体横向滚动 */
 @media (max-width: 640px) {
+  /* 手机 GPU 上模糊半径的成本是线性以上的：统一降一档 */
+  :root {
+    --blur: saturate(160%) blur(12px);
+    --blur-lg: saturate(160%) blur(18px);
+  }
+
   .main {
-    padding: var(--s-4) var(--s-4) 48px;
+    padding: var(--s-4) var(--s-4) 56px;
   }
 
   /* 窄屏下状态胶囊必然换行，此时不再需要"与标题首行对齐"的偏移，
@@ -1980,7 +2110,7 @@ p {
   }
 
   .card-head h2 {
-    font-size: 17px;
+    font-size: 19px;
   }
 
   .card-actions {
@@ -2023,12 +2153,6 @@ p {
   .icon-btn {
     width: 38px;
     height: 38px;
-  }
-
-  .select {
-    background-position:
-      calc(100% - 17px) 21px,
-      calc(100% - 12px) 21px;
   }
 
   .editor-grid {
@@ -2200,6 +2324,49 @@ p {
   tab-size: 2;
 }
 
+/* ==================== 降级方案 ==================== */
+
+/* 1) 系统开启「减弱透明度」：玻璃全部换成不透明表面，模糊整个关掉。
+      文字对比度反而更高，功能与布局完全不变。 */
+@media (prefers-reduced-transparency: reduce) {
+  .sidebar,
+  .card,
+  .modal,
+  .toast,
+  .modal-mask {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--surface);
+  }
+
+  .modal-mask {
+    background: var(--scrim);
+  }
+
+  body::before {
+    display: none;
+  }
+}
+
+/* 2) 浏览器不支持背景模糊（老版本 Firefox / 精简内核）：同样退到不透明表面。 */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .sidebar,
+  .card,
+  .modal,
+  .toast {
+    background: var(--surface);
+  }
+
+  .modal-mask {
+    background: var(--scrim);
+  }
+
+  body::before {
+    display: none;
+  }
+}
+
+/* 3) 关闭动效：入场、过渡、循环动画一律停掉（状态呼吸灯保留为静态）。 */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -2207,5 +2374,11 @@ p {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  html.has-reveal .reveal {
+    opacity: 1;
+    transform: none;
   }
 }

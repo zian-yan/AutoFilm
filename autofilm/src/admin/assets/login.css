@@ -1,13 +1,17 @@
 /*
- * AutoFilm 登录页 —— "Apple System" 视觉
+ * AutoFilm 登录页 —— "Apple Glass" 视觉
  *
- * 与主面板共用同一套设计令牌（SF 字体栈 / 系统蓝 / 19px 大圆角 / 毛玻璃 /
+ * 与主面板共用同一套设计令牌（SF 字体栈 / 系统蓝 / 大圆角 / 毛玻璃 /
  * iOS 转场曲线），但不加载 app.css：登录页只服务未认证用户，保持极简独立。
  * 层级规则与 app.css 头部的「层级契约」一致，两处修改需同步。
  *
- * 视觉上比面板多走一步：舞台背景带两团极柔的辉光（浅色为蓝紫、深色为深蓝），
- * 卡片浮在辉光之上并做轻微毛玻璃 —— 这是 apple.com 与 WWDC 页面常用的
- * "安静但有纵深"的做法，纯 CSS 实现，不引入任何外部资源（符合 CSP 同源约束）。
+ * 视觉上比面板多走一步：舞台背景带三团极柔的辉光，卡片浮在辉光之上做毛玻璃 ——
+ * 这是 apple.com 与 WWDC 页面常用的"安静但有纵深"的做法。纯 CSS 实现，
+ * 不引入任何外部资源（符合 CSP 同源约束，style-src 'self' 也不允许内联样式）。
+ *
+ * 性能：整页只有卡片这一块模糊层，模糊半径 30px；辉光层是固定定位的静态渐变，
+ * 不参与重绘。系统开启「减弱透明度」或浏览器不支持背景模糊时，卡片退化为
+ * 不透明表面，观感与功能都不受影响。
  */
 
 :root {
@@ -15,7 +19,7 @@
     -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI Variable Display",
     "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", sans-serif;
 
-  --t-title: 20px;
+  --t-display: clamp(26px, 1.1rem + 1vw, 30px);
   --t-body: 15px;
   --t-label: 13px;
   --t-caption: 13px;
@@ -32,17 +36,19 @@
   --s-5: 24px;
   --s-6: 32px;
   --s-7: 48px;
+  --s-8: 56px;
 
-  --r-xs: 6px;
-  --r-sm: 8px;
-  --r-md: 10px;
-  --r-lg: 14px;
-  --r-xl: 19px;
+  --r-xs: 8px;
+  --r-sm: 10px;
+  --r-md: 12px;
+  --r-lg: 18px;
+  --r-xl: 28px;
   --r-pill: 980px;
 
   --ease: cubic-bezier(0.32, 0.72, 0, 1);
-  --dur: 200ms;
-  --dur-fast: 130ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur: 220ms;
+  --dur-fast: 140ms;
 }
 
 /* ==================== 主题：浅色 ==================== */
@@ -52,10 +58,10 @@ html[data-theme="light"] {
 
   --paper: #f5f5f7;
   --surface: #ffffff;
-  --field-bg: #f2f2f4;
-  --field-bg-hover: #eaeaec;
+  --field-bg: rgba(0, 0, 0, 0.05);
+  --field-bg-hover: rgba(0, 0, 0, 0.08);
   --field-focus-bg: #ffffff;
-  --line: rgba(0, 0, 0, 0.09);
+  --line: rgba(0, 0, 0, 0.08);
 
   --ink: #1d1d1f;
   --body: #3a3a3c;
@@ -70,10 +76,17 @@ html[data-theme="light"] {
   --danger: #d70015;
   --danger-tint: rgba(255, 59, 48, 0.08);
 
-  --glass: rgba(255, 255, 255, 0.78);
-  --shadow-2: 0 2px 8px rgba(0, 0, 0, 0.05), 0 32px 72px -24px rgba(0, 0, 0, 0.24);
+  --glass-card: rgba(255, 255, 255, 0.72);
+  --glass-edge: rgba(0, 0, 0, 0.07);
+  --glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  --shadow-2:
+    0 2px 6px rgba(0, 0, 0, 0.05),
+    0 18px 40px -14px rgba(0, 0, 0, 0.16),
+    0 56px 104px -36px rgba(0, 0, 0, 0.3);
+
   --glow-1: rgba(0, 113, 227, 0.16);
-  --glow-2: rgba(175, 82, 222, 0.14);
+  --glow-2: rgba(175, 82, 222, 0.13);
+  --glow-3: rgba(48, 209, 88, 0.07);
 }
 
 /* ==================== 主题：深色 ==================== */
@@ -83,28 +96,34 @@ html[data-theme="dark"] {
 
   --paper: #000000;
   --surface: #1c1c1e;
-  --field-bg: #2c2c2e;
-  --field-bg-hover: #363638;
+  --field-bg: rgba(255, 255, 255, 0.1);
+  --field-bg-hover: rgba(255, 255, 255, 0.14);
   --field-focus-bg: #2c2c2e;
-  --line: rgba(255, 255, 255, 0.1);
+  --line: rgba(255, 255, 255, 0.12);
 
   --ink: #f5f5f7;
   --body: #d1d1d6;
   --muted: #a1a1a6;
   --faint: #8e8e93;
 
-  --accent-solid: #0a84ff;
-  --accent-hover: #409cff;
+  --accent-solid: #0a72e0;
+  --accent-hover: #1a80ee;
   --accent-on: #ffffff;
   --accent-ring: rgba(10, 132, 255, 0.42);
 
   --danger: #ff453a;
   --danger-tint: rgba(255, 69, 58, 0.14);
 
-  --glass: rgba(28, 28, 30, 0.8);
-  --shadow-2: 0 2px 10px rgba(0, 0, 0, 0.5), 0 40px 80px -24px rgba(0, 0, 0, 0.9);
-  --glow-1: rgba(10, 132, 255, 0.3);
-  --glow-2: rgba(94, 92, 230, 0.24);
+  --glass-card: rgba(30, 30, 32, 0.66);
+  --glass-edge: rgba(255, 255, 255, 0.12);
+  --glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --shadow-2:
+    0 2px 10px rgba(0, 0, 0, 0.5),
+    0 44px 88px -28px rgba(0, 0, 0, 0.9);
+
+  --glow-1: rgba(10, 132, 255, 0.28);
+  --glow-2: rgba(94, 92, 230, 0.22);
+  --glow-3: rgba(48, 209, 88, 0.08);
 }
 
 *,
@@ -119,6 +138,10 @@ body {
   padding: 0;
 }
 
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
 body {
   min-height: 100vh;
   min-height: 100dvh;
@@ -129,17 +152,24 @@ body {
   background: var(--paper);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
 }
 
-/* 舞台辉光：两团大半径径向渐变，用伪元素承载，不参与布局 */
+/* 舞台辉光：三团大半径径向渐变，用伪元素承载，不参与布局、不拦截指针。
+   它们是玻璃卡片"能透出东西"的唯一来源 —— 没有这层底色，模糊与半透明
+   在纯色背景上等于看不出来。 */
 body::before {
   content: "";
   position: fixed;
   inset: -20vmax;
   z-index: 0;
   background:
-    radial-gradient(38vmax 38vmax at 26% 18%, var(--glow-1) 0%, transparent 68%),
-    radial-gradient(34vmax 34vmax at 78% 84%, var(--glow-2) 0%, transparent 66%);
+    radial-gradient(40vmax 40vmax at 26% 20%, var(--glow-1) 0%, transparent 68%),
+    radial-gradient(36vmax 36vmax at 78% 82%, var(--glow-2) 0%, transparent 66%),
+    radial-gradient(30vmax 30vmax at 82% 14%, var(--glow-3) 0%, transparent 64%);
   pointer-events: none;
 }
 
@@ -154,27 +184,27 @@ body::before {
   padding: var(--s-6);
 }
 
-/* 玻璃卡片：半透明底 + 模糊，让辉光透过卡片形成纵深 */
+/* 玻璃卡片：半透明底 + 模糊 + 上沿一线高光 + 层次化阴影，让辉光透过卡片形成纵深 */
 .login-card {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 22px;
   width: 100%;
-  max-width: 400px;
-  padding: 40px 32px 32px;
-  border: 1px solid var(--line);
-  border-radius: 26px;
-  background: var(--glass);
-  backdrop-filter: saturate(180%) blur(24px);
-  -webkit-backdrop-filter: saturate(180%) blur(24px);
-  box-shadow: var(--shadow-2);
-  animation: card-in 480ms var(--ease) both;
+  max-width: 420px;
+  padding: 48px 36px 36px;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--r-xl);
+  background: var(--glass-card);
+  backdrop-filter: saturate(180%) blur(30px);
+  -webkit-backdrop-filter: saturate(180%) blur(30px);
+  box-shadow: var(--shadow-2), var(--glass-hi);
+  animation: card-in 560ms var(--ease-out) both;
 }
 
 @keyframes card-in {
   from {
     opacity: 0;
-    transform: translateY(12px) scale(0.985);
+    transform: translateY(14px) scale(0.985);
   }
 }
 
@@ -182,7 +212,7 @@ body::before {
   display: flex;
   align-items: center;
   gap: var(--s-3);
-  margin-bottom: var(--s-1);
+  margin-bottom: var(--s-2);
 }
 
 /* 与面板一致的品牌标记：圆角方块 + 单色字符 + 内高光 */
@@ -190,9 +220,9 @@ body::before {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 44px;
-  height: 44px;
-  border-radius: 13px;
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
   background: linear-gradient(160deg, #2f9bff 0%, #0071e3 55%, #0062c4 100%);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.34),
@@ -209,15 +239,17 @@ body::before {
   line-height: 1.2;
 }
 
+/* L0：登录页唯一的大标题，字号与字距按 Apple 的"大而不重"取值 */
 .brand-text strong {
-  font-size: var(--t-title);
+  font-size: var(--t-display);
   font-weight: var(--w-semibold);
-  letter-spacing: -0.015em;
+  line-height: 1.12;
+  letter-spacing: -0.02em;
   color: var(--ink);
 }
 
 .brand-text small {
-  margin-top: 3px;
+  margin-top: 4px;
   font-size: var(--t-caption);
   font-weight: var(--w-normal);
   color: var(--faint);
@@ -236,11 +268,12 @@ body::before {
   color: var(--ink);
 }
 
-/* L2：填充式输入，聚焦时才浮起为表面色 + 系统蓝环 */
+/* L2：填充式输入，聚焦时才浮起为表面色 + 系统蓝环。
+   不加 backdrop-filter：输入框随每次按键重绘，模糊会拖慢输入。 */
 .field input {
   width: 100%;
-  height: 46px;
-  padding: 0 14px;
+  height: 48px;
+  padding: 0 16px;
   border: 1px solid transparent;
   border-radius: var(--r-md);
   background: var(--field-bg);
@@ -274,12 +307,14 @@ body::before {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 48px;
+  height: 50px;
   margin-top: var(--s-2);
   border: 0;
   border-radius: var(--r-pill);
   background: var(--accent-solid);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.14),
+    0 8px 20px -10px rgba(0, 113, 227, 0.6);
   font-family: inherit;
   font-size: 16px;
   font-weight: var(--w-semibold);
@@ -294,6 +329,9 @@ body::before {
 
 .btn-submit:hover:not(:disabled) {
   background: var(--accent-hover);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.14),
+    0 12px 26px -12px rgba(0, 113, 227, 0.75);
 }
 
 .btn-submit:active:not(:disabled) {
@@ -331,11 +369,21 @@ body::before {
   font-weight: var(--w-medium);
   line-height: 1.45;
   color: var(--danger);
+  animation: error-in var(--dur) var(--ease);
+}
+
+@keyframes error-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
 }
 
 .is-hidden {
   display: none !important;
 }
+
+/* ==================== 响应式 ==================== */
 
 @media (max-width: 480px) {
   .login-stage {
@@ -343,8 +391,34 @@ body::before {
   }
 
   .login-card {
-    padding: 32px 24px 24px;
-    border-radius: 22px;
+    padding: 36px 24px 28px;
+    border-radius: 24px;
+  }
+}
+
+/* ==================== 降级方案 ==================== */
+
+/* 系统开启「减弱透明度」：卡片退化为不透明表面，模糊与辉光一并关掉 */
+@media (prefers-reduced-transparency: reduce) {
+  .login-card {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--surface);
+  }
+
+  body::before {
+    display: none;
+  }
+}
+
+/* 浏览器不支持背景模糊：同样退到不透明表面 */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .login-card {
+    background: var(--surface);
+  }
+
+  body::before {
+    display: none;
   }
 }
 
@@ -353,6 +427,7 @@ body::before {
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
 }

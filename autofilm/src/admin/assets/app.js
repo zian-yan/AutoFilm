@@ -628,6 +628,7 @@ function render() {
   updateChrome(active);
   renderEditorModal();
   syncLocks();
+  revealOnScroll();
 }
 
 function renderSection(container, section, heading) {
@@ -2716,6 +2717,55 @@ async function saveEditor() {
   closeEditor();
 }
 
+/* ---------------- 滚动入场（渐进增强） ---------------- */
+
+/**
+ * 卡片进入视口时淡入上移。
+ *
+ * 只做视觉增强，不参与任何功能：
+ * - 没有 IntersectionObserver、或用户开启「减弱动态效果」时完全不启用，内容直接可见；
+ * - 首屏内的元素当场标记为已入场，只有折叠以下的元素才先隐藏再观察，
+ *   所以不会因为脚本没跑完而出现空白；
+ * - 每次重绘（render）都会重新判定，避免轮询或切换分区后卡片停在隐藏态。
+ */
+const REVEAL_SELECTOR = '.content > .card, .content > .segmented';
+let revealObserver = null;
+
+function setupReveal() {
+  if (!('IntersectionObserver' in window)) return;
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  document.documentElement.classList.add('has-reveal');
+  revealObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        entry.target.classList.add('is-in');
+        revealObserver.unobserve(entry.target);
+      }
+    },
+    { rootMargin: '0px 0px -6% 0px', threshold: 0.06 },
+  );
+}
+
+function revealOnScroll() {
+  if (!revealObserver) return;
+  const viewport = window.innerHeight || document.documentElement.clientHeight || 0;
+  let index = 0;
+  for (const node of document.querySelectorAll(REVEAL_SELECTOR)) {
+    node.classList.add('reveal');
+    node.classList.remove('is-in');
+    // 已在视口内（或视口高度未知）→ 直接显示，不做入场动画。
+    if (!viewport || node.getBoundingClientRect().top < viewport * 0.94) {
+      node.classList.add('is-in');
+      continue;
+    }
+    // 逐个错开 60ms，最多错 4 档：同屏卡片不多，再多只会让最后一张明显迟到。
+    node.style.setProperty('--reveal-delay', `${Math.min(index, 4) * 60}ms`);
+    index += 1;
+    revealObserver.observe(node);
+  }
+}
+
 /* ---------------- 启动 ---------------- */
 
 function bindChrome() {
@@ -2747,6 +2797,7 @@ function bindChrome() {
 async function boot() {
   loadTheme();
   bindChrome();
+  setupReveal();
   try {
     applyState(await requestState());
   } catch (err) {
