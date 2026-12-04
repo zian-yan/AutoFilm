@@ -73,7 +73,11 @@ docker build -f autofilm/docker/Dockerfile -t autofilm:local .
    镜像地址 `ghcr.io/zian-yan/autofilm:latest`，`latest` 跟随最新正式版，需要固定版本时改用
    `ghcr.io/zian-yan/autofilm:3.3.1` 这类语义化标签。
 
-2. **从源码构建**
+   发布只提供 Docker 镜像，不再附带独立二进制压缩包；Release 里只有更新说明。
+   镜像内的 Linux 二进制是镜像构建的中间产物，跟随镜像平台（`linux/amd64`、`linux/arm64`）
+   按需编译，不单独对外发布。
+
+2. **从源码构建**（需要裸二进制时）
 
    ```bash
    cd autofilm
@@ -114,7 +118,7 @@ docker build -f autofilm/docker/Dockerfile -t autofilm:local .
 
 本仓库采用 **修改版 GNU AGPL-3.0**，与上游 [AkimioJR/AutoFilm](https://github.com/AkimioJR/AutoFilm)、
 [AkimioJR/MediaWarp](https://github.com/AkimioJR/MediaWarp) 完全一致。完整文本见
-[`LICENSE`](./LICENSE)（仓库根，覆盖整个仓库），`autofilm/LICENSE` 为同一份文件（随二进制发布包分发），
+[`LICENSE`](./LICENSE)（仓库根，覆盖整个仓库），`autofilm/LICENSE` 为同一份文件（随源码分发），
 `mediawarp/LICENSE` 随子模块保留。
 
 在 AGPL-3.0 之上附加的三条条件：

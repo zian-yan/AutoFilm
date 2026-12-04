@@ -7,15 +7,14 @@ on:
   push:
     tags:
       - "v*.*.*"
-  # 手动触发仅用于重跑构建 / 补产物，不会创建 Release（Release 只认 tag）。
+  # 手动触发仅用于重跑镜像构建，不会创建 Release（Release 只认 tag）。
   workflow_dispatch:
 
 jobs:
-  build-binary:
-    uses: ./.github/workflows/build-binary.yaml
-
+  # 发布产物只有 Docker 镜像，不再产出面向用户的独立 release 二进制压缩包。
+  # 镜像内必需的 Linux 二进制属于镜像构建的内部中间产物，由 build-docker 内部
+  # 按 platforms 条件构建（见 build-image-binaries.yaml），不属于发布内容。
   build-docker:
-    needs: build-binary
     # 复用工作流内部声明了 packages: write（推 GHCR），调用方必须显式授予，
     # 否则整个 workflow 会在启动阶段直接 startup_failure。
     permissions:
@@ -24,18 +23,21 @@ jobs:
     uses: ./.github/workflows/build-docker.yaml
     with:
       push: true
+      # 发布镜像的平台清单：同时也是镜像所需二进制的构建条件，
+      # 不在列表中的平台既不会构建镜像，也不会编译二进制。
+      platforms: "linux/amd64,linux/arm64"
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   github-release:
     name: Create GitHub Release
-    needs: [build-binary, build-docker]
+    needs: [build-docker]
     # 两道门槛：
-    # 1. 必须是版本 tag 触发的运行 —— 手动触发只重跑构建，不产出 Release；
-    # 2. Docker 镜像是附加产物，即使镜像环节失败（比如未配置 Docker Hub 凭据），
-    #    只要二进制构建成功就继续发布 Release，避免整条流水线因此中断。
-    if: ${{ always() && needs.build-binary.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    # 1. 必须是版本 tag 触发的运行 —— 手动触发只重跑镜像，不产出 Release；
+    # 2. 镜像是唯一发布产物，镜像构建 / 推送失败时不再创建 Release，
+    #    避免出现「有版本号却没有对应镜像」的空发布。
+    if: ${{ always() && needs.build-docker.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -45,59 +47,6 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-
-      - name: Download binary artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: dist/input
-
-      # 根据可执行二进制文件的后缀进行打包，如果无后缀，则使用tar.gz格式，如果是exe，则使用zip格式
-      # 打包后的文件名为 AutoFilm-<target>.<ext>
-      # 打包内容有可执行二进制文件、LICENSE、config/config.example.yaml
-      - name: Package release files
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          input_dir="${GITHUB_WORKSPACE}/dist/input"
-          output_dir="${GITHUB_WORKSPACE}/dist/release"
-          mkdir -p "${output_dir}"
-
-          for artifact_dir in "${input_dir}"/*; do
-            [[ -d "${artifact_dir}" ]] || continue
-
-            target="$(basename "${artifact_dir}")"
-            package_dir="${GITHUB_WORKSPACE}/dist/package/${target}"
-
-            mkdir -p "${package_dir}"
-
-            shopt -s nullglob
-            bins=("${artifact_dir}"/*)
-            shopt -u nullglob
-
-            if (( ${#bins[@]} != 1 )); then
-              echo "Expected exactly one binary in ${artifact_dir}, found ${#bins[@]}" >&2
-              exit 1
-            fi
-
-            bin_path="${bins[0]}"
-            bin_name="$(basename "${bin_path}")"
-
-            cp "${bin_path}" "${package_dir}/${bin_name}"
-            cp autofilm/LICENSE "${package_dir}/LICENSE"
-            cp autofilm/config/config.example.yaml "${package_dir}/config.example.yaml"
-
-            pushd "${package_dir}" > /dev/null
-
-            if [[ "${bin_name}" == *.exe ]]; then
-              zip -r "${output_dir}/AutoFilm-${target}.zip" "${bin_name}" LICENSE config.example.yaml
-            else
-              chmod +x "${bin_name}"
-              tar czf "${output_dir}/AutoFilm-${target}.tar.gz" "${bin_name}" LICENSE config.example.yaml
-            fi
-
-            popd > /dev/null
-          done
 
       # 只有版本 tag 能走到这里（job 级 if 已过滤），因此 tag 名即发布名，
       # 不再有滚动预发布这一分支。
@@ -231,6 +180,7 @@ jobs:
 
           BODY="${BODY}"$'\n\n'"### 🐳 Docker 镜像"$'\n\n'
           BODY="${BODY}本次发布 \`${IMAGE}:latest\`（始终指向最新正式版）。需要可复现部署时改用固定版本标签：\`${IMAGE}:${VERSION}\`、\`${IMAGE}:${MINOR}\`、\`${IMAGE}:${MAJOR}\`。"
+          BODY="${BODY}"$'\n\n'"发布产物只提供 Docker 镜像，不再提供独立二进制压缩包；需要裸二进制时请按 README 从源码构建。"
 
           COMPOSE_CONTENT=$(cat autofilm/docker/compose.yaml)
           BODY="${BODY}"$'\n\n'"### 📦 Docker Compose 配置示例"$'\n\n'"\`\`\`yaml"$'\n'"${COMPOSE_CONTENT}"$'\n'"\`\`\`"
@@ -248,11 +198,10 @@ jobs:
 
       # 一律发布为正式版：不再维护滚动 pre-release 分支，
       # Releases 列表里只会出现 v* 版本，不会有一堆 pre-release 干扰。
+      # 注意：发布只带说明，不再上传任何二进制附件 —— 唯一发布产物是 Docker 镜像。
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.release_tag.outputs.tag_name }}
           prerelease: false
           body: ${{ steps.release_body.outputs.body }}
-          files: |
-            dist/release/AutoFilm*

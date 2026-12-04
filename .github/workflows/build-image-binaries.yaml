@@ -1,0 +1,107 @@
+name: Build Image Binaries
+
+# 发布流程只产出 Docker 镜像，不再提供面向用户的独立 release 二进制。
+# 本工作流是唯一例外：只编译镜像构建所必需的 Linux 静态二进制，
+# 由 build-docker.yaml 按实际构建的平台调用（workflow_call），
+# 产物仅在同一次 run 内作为镜像构建上下文消费，不对外发布。
+#
+# 条件构建规则：
+# - 平台 → Rust target 的映射只在本文件维护；未登记的 Docker 平台直接报错，
+#   避免镜像里悄悄少了某个架构的二进制；
+# - 构建矩阵完全由调用方传入的 platforms 生成：镜像只构建 amd64 时就不会编译 arm64；
+# - 固定 musl 静态链接（运行阶段是 alpine），不再产出 macOS / Windows 目标。
+on:
+  workflow_call:
+    inputs:
+      platforms:
+        description: "需要打进镜像的 Docker 平台（逗号分隔），按此列表生成构建矩阵"
+        required: false
+        type: string
+        default: "linux/amd64,linux/arm64"
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "需要打进镜像的 Docker 平台（逗号分隔）"
+        required: false
+        type: string
+        default: "linux/amd64,linux/arm64"
+
+jobs:
+  resolve:
+    name: Resolve target matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.map.outputs.matrix }}
+    steps:
+      - name: Map Docker platforms to Rust targets
+        id: map
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+
+          entries=()
+          IFS=',' read -ra items <<< "${PLATFORMS}"
+          for raw in "${items[@]}"; do
+            platform="$(echo "${raw}" | tr -d '[:space:]')"
+            [ -n "${platform}" ] || continue
+
+            case "${platform}" in
+              linux/amd64) target="x86_64-unknown-linux-musl" ;;
+              linux/arm64) target="aarch64-unknown-linux-musl" ;;
+              *)
+                echo "::error::平台 ${platform} 没有对应的镜像二进制：请先在 build-image-binaries.yaml 的映射中登记" >&2
+                exit 1
+                ;;
+            esac
+
+            entries+=("{\"platform\":\"${platform}\",\"target\":\"${target}\"}")
+          done
+
+          if (( ${#entries[@]} == 0 )); then
+            echo "::error::platforms 为空，至少需要一个 Docker 平台" >&2
+            exit 1
+          fi
+
+          joined="$(IFS=,; echo "${entries[*]}")"
+          echo "matrix={\"include\":[${joined}]}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build for ${{ matrix.platform }} (${{ matrix.target }})
+    needs: resolve
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # rust-toolchain.toml 是编译器版本的唯一来源：直接装它，免得先装 stable 再被 rustup 换掉
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' autofilm/rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      # 只产出镜像内使用的二进制，因此固定 musl 静态链接：
+      # 运行阶段是 alpine（musl），动态链接的 gnu 二进制会直接启动失败。
+      - name: Build binary
+        uses: houseabsolute/actions-rust-cross@v1
+        with:
+          command: build
+          working-directory: autofilm
+          target: ${{ matrix.target }}
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          args: "--locked --release"
+          strip: true
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.target }}
+          path: autofilm/target/${{ matrix.target }}/release/autofilm
+          if-no-files-found: error

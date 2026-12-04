@@ -1,5 +1,8 @@
 name: Build Docker
 
+# 发布流水线只产出镜像：本工作流负责构建并推送镜像。
+# 镜像内所需的 Linux 二进制不是发布产物，由 image-binaries 作业按 platforms
+# 条件构建后仅作为构建上下文使用（条件规则见 build-image-binaries.yaml）。
 on:
   workflow_call:
     inputs:
@@ -7,6 +10,11 @@ on:
         description: "Whether to push the Docker image"
         required: true
         type: boolean
+      platforms:
+        description: "镜像目标平台（逗号分隔）；镜像所需二进制按同一列表条件构建"
+        required: false
+        type: string
+        default: "linux/amd64,linux/arm64"
     secrets:
       # 允许为空：fork 或未配置 Docker Hub 凭据时自动跳过 Docker Hub，
       # 只推送到 GHCR（使用内置 GITHUB_TOKEN），避免整条发布流水线中断。
@@ -16,7 +24,16 @@ on:
         required: false
 
 jobs:
+  # 发布产物只有镜像，二进制是镜像的内部中间产物：这里按 platforms 条件构建，
+  # 只有镜像真正要构建的平台才会编译对应 target（规则见 build-image-binaries.yaml）。
+  image-binaries:
+    name: Build Image Binaries
+    uses: ./.github/workflows/build-image-binaries.yaml
+    with:
+      platforms: ${{ inputs.platforms }}
+
   build-docker:
+    needs: image-binaries
     runs-on: ubuntu-latest
     name: Build Docker Image
     permissions:
@@ -71,6 +88,35 @@ jobs:
             type=ref,event=tag
             type=edge
 
+      # 平台列表在这里归一化：同一份 platforms 既决定构建哪些二进制，
+      # 也决定 buildx 构建哪些镜像，避免镜像平台与二进制平台不一致。
+      - name: Resolve build platforms
+        id: platforms
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+
+          resolved=""
+          IFS=',' read -ra items <<< "${PLATFORMS}"
+          for raw in "${items[@]}"; do
+            platform="$(echo "${raw}" | tr -d '[:space:]')"
+            [ -n "${platform}" ] || continue
+            resolved="${resolved}${platform}"$'\n'
+          done
+
+          if [ -z "${resolved}" ]; then
+            echo "::error::platforms 为空，至少需要一个 Docker 平台" >&2
+            exit 1
+          fi
+
+          {
+            echo "list<<PLATFORMS_EOF"
+            printf '%s' "${resolved}"
+            echo "PLATFORMS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Download Linux binary artifacts
         uses: actions/download-artifact@v8
         with:
@@ -79,13 +125,33 @@ jobs:
 
       - name: Prepare Docker build binaries
         shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
           set -euo pipefail
 
-          mkdir -p targets/linux/amd64 targets/linux/arm64
+          # Dockerfile.ci 约定从 targets/${TARGETPLATFORM}/autofilm 取二进制，
+          # 平台 → target 的映射必须与 build-image-binaries.yaml 保持一致；
+          # 这里只摆放本次镜像真正要构建的平台，未登记的平台上直接报错。
+          declare -A targets=(
+            ["linux/amd64"]="x86_64-unknown-linux-musl"
+            ["linux/arm64"]="aarch64-unknown-linux-musl"
+          )
 
-          cp targets/x86_64-unknown-linux-musl/autofilm targets/linux/amd64/autofilm
-          cp targets/aarch64-unknown-linux-musl/autofilm targets/linux/arm64/autofilm
+          IFS=',' read -ra items <<< "${PLATFORMS}"
+          for raw in "${items[@]}"; do
+            platform="$(echo "${raw}" | tr -d '[:space:]')"
+            [ -n "${platform}" ] || continue
+
+            target="${targets[${platform}]:-}"
+            if [ -z "${target}" ]; then
+              echo "::error::平台 ${platform} 缺少二进制映射，请与 build-image-binaries.yaml 同步" >&2
+              exit 1
+            fi
+
+            mkdir -p "targets/${platform}"
+            cp "targets/${target}/autofilm" "targets/${platform}/autofilm"
+          done
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -112,9 +178,8 @@ jobs:
         with:
           context: .
           file: autofilm/docker/Dockerfile.ci
-          platforms: |
-            linux/amd64
-            linux/arm64
+          # 与 image-binaries 使用同一份 platforms：二进制和镜像平台不会漂移
+          platforms: ${{ steps.platforms.outputs.list }}
           push: ${{ inputs.push }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
