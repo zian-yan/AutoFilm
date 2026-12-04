@@ -61,6 +61,10 @@ const EMPTY_CONFIG_SKELETON: &str = "\
 pub struct ValidationIssue {
     pub field: String,
     pub message: String,
+    /// 是否阻断启动。面板保存一律拦截；这里只标记「带病启动会互删产物」的冲突。
+    /// 不序列化给前端：前端只需要 field / message 做字段定位。
+    #[serde(skip_serializing)]
+    pub blocking: bool,
 }
 
 impl ValidationIssue {
@@ -68,6 +72,16 @@ impl ValidationIssue {
         Self {
             field: field.into(),
             message: message.into(),
+            blocking: false,
+        }
+    }
+
+    /// 路径独占冲突：旧配置带着它启动会互相删除产物，必须硬失败。
+    pub fn blocking(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            message: message.into(),
+            blocking: true,
         }
     }
 }
@@ -518,12 +532,72 @@ fn validate_media_servers(
     ids
 }
 
+/// 路径重叠关系：同一目录，或一个目录在另一个之内。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathOverlap {
+    Same,
+    Nested,
+}
+
+/// 把配置里的路径收敛成可比较的键。
+///
+/// 只做词法归一（统一分隔符、去掉 `.` / `..`、去尾斜杠），不访问文件系统：
+/// 校验发生在写盘之前，目标目录可能还不存在。也因此无法把相对路径解析为
+/// 绝对路径——`media/ani` 与 `/media/ani` 视为两个不同的目录。
+fn normalize_path_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let absolute = text.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in text.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    let key = if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    };
+    // Windows 文件系统大小写不敏感，不折叠会让 `D:\Media` 和 `d:/media` 绕过校验。
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
+/// 判断两个（已归一化的）路径是否相同或有包含关系。
+fn path_overlap(left: &str, right: &str) -> Option<PathOverlap> {
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    if left == right {
+        return Some(PathOverlap::Same);
+    }
+    if left.starts_with(&format!("{right}/")) || right.starts_with(&format!("{left}/")) {
+        return Some(PathOverlap::Nested);
+    }
+    None
+}
+
 fn validate_alist2strm(
     items: &[alist2strm::Config],
     alist_ids: &HashSet<String>,
     issues: &mut Vec<ValidationIssue>,
 ) {
     let mut ids = HashSet::new();
+    // 源路径按任务独占：存储浏览页要按当前路径反查唯一任务，父子嵌套会让映射
+    // 出现二义性（子目录该归属父任务还是子任务）。
+    let mut sources: Vec<(String, usize, String)> = Vec::new();
+    // 输出目录按任务独占：清理是「目标目录整棵树 - 本轮扫到的集合」，两个任务
+    // 共用同一个目录（或一个目录套在另一个里面）会互删对方的产物。
+    let mut targets: Vec<(String, usize, String)> = Vec::new();
+
     for (index, item) in items.iter().enumerate() {
         let base = format!("alist2strm_tasks[{index}]");
         check_task_id(&base, &item.id, &mut ids, "Alist2Strm", issues);
@@ -546,12 +620,61 @@ fn validate_alist2strm(
                 format!("{base}.source_dir"),
                 "扫描目录必须是 AList 上的绝对路径，以 `/` 开头",
             ));
+        } else {
+            let key = normalize_path_key(Path::new(&item.source_dir));
+            let conflict = sources.iter().find_map(|(other, other_index, other_id)| {
+                path_overlap(&key, other).map(|kind| (kind, *other_index, other_id.as_str()))
+            });
+            if let Some((kind, other_index, other_id)) = conflict {
+                let message = match kind {
+                    PathOverlap::Same => format!(
+                        "扫描目录与第 {} 个任务「{}」相同；一个路径只能归属一个任务",
+                        other_index + 1,
+                        other_id
+                    ),
+                    PathOverlap::Nested => format!(
+                        "扫描目录与第 {} 个任务「{}」的扫描目录存在父子关系；任务之间不允许嵌套，否则按路径无法唯一确定任务",
+                        other_index + 1,
+                        other_id
+                    ),
+                };
+                issues.push(ValidationIssue::blocking(
+                    format!("{base}.source_dir"),
+                    message,
+                ));
+            }
+            sources.push((key, index, item.id.clone()));
         }
+
         if item.target_dir.as_os_str().is_empty() {
             issues.push(ValidationIssue::new(
                 format!("{base}.target_dir"),
                 "输出目录不能为空",
             ));
+        } else {
+            let key = normalize_path_key(&item.target_dir);
+            let conflict = targets.iter().find_map(|(other, other_index, other_id)| {
+                path_overlap(&key, other).map(|kind| (kind, *other_index, other_id.as_str()))
+            });
+            if let Some((kind, other_index, other_id)) = conflict {
+                let message = match kind {
+                    PathOverlap::Same => format!(
+                        "输出目录与第 {} 个任务「{}」相同；一个目录只能归属一个任务，否则开启同步清理后会互相删除对方生成的文件",
+                        other_index + 1,
+                        other_id
+                    ),
+                    PathOverlap::Nested => format!(
+                        "输出目录与第 {} 个任务「{}」的输出目录互相包含；清理是递归的，父目录会把子任务的产物当成过期文件删掉",
+                        other_index + 1,
+                        other_id
+                    ),
+                };
+                issues.push(ValidationIssue::blocking(
+                    format!("{base}.target_dir"),
+                    message,
+                ));
+            }
+            targets.push((key, index, item.id.clone()));
         }
     }
 }
@@ -624,6 +747,8 @@ fn validate_ani2alist(
                 "挂载路径必须是 AList 上的绝对路径，以 `/` 开头",
             ));
         }
+        // 多个追番任务共用一个 UrlTree 挂载路径是设计内的用法（各任务按自己的
+        // key 往同一棵树 upsert），这里不做独占限制；只要求 cron 尽量错开。
         if item.source.source_url.trim().is_empty() {
             issues.push(ValidationIssue::new(
                 format!("{base}.source.source_url"),
@@ -1080,5 +1205,166 @@ library_poster_tasks:
         );
 
         fs::remove_dir_all(config_path.parent().unwrap()).ok();
+    }
+
+    /// 输出目录必须按任务独占：同一个目录、父子目录都要在保存与启动时挡住。
+    #[test]
+    fn rejects_duplicate_and_nested_alist2strm_targets() {
+        let yaml = r#"
+alist:
+  - id: 存储
+    base_url: http://a
+alist2strm_tasks:
+  - id: 甲
+    alist: 存储
+    source_dir: /ani
+    target_dir: /media/ani
+  - id: 乙
+    alist: 存储
+    source_dir: /movies
+    target_dir: /media/ani/
+  - id: 丙
+    alist: 存储
+    source_dir: /tv
+    target_dir: /media/ani/tv
+  - id: 丁
+    alist: 存储
+    source_dir: /other
+    target_dir: /media/other
+"#;
+        let issues = Config::from_yaml(yaml).unwrap().validate();
+        let fields: Vec<&str> = issues.iter().map(|issue| issue.field.as_str()).collect();
+        assert!(
+            fields.contains(&"alist2strm_tasks[1].target_dir"),
+            "同一目录应报重复: {issues:?}"
+        );
+        assert!(
+            fields.contains(&"alist2strm_tasks[2].target_dir"),
+            "嵌套目录应报重叠: {issues:?}"
+        );
+        assert!(
+            !fields.contains(&"alist2strm_tasks[3].target_dir"),
+            "互不相关的目录不应报错: {issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("一个目录只能归属一个任务")),
+            "应给出人话原因: {issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.blocking && issue.field == "alist2strm_tasks[1].target_dir"),
+            "重复目录必须阻断启动: {issues:?}"
+        );
+    }
+
+    /// 追番任务共用 UrlTree 挂载路径是示例配置里的正常用法，不能误判成冲突。
+    #[test]
+    fn shared_ani2alist_mount_is_allowed() {
+        let yaml = r#"
+alist:
+  - id: 存储
+    base_url: http://a
+ani2alist_tasks:
+  - id: 甲
+    alist: 存储
+    target_dir: /Anime
+    source:
+      source_url: https://example.com/data.json
+      rss_url: https://example.com/rss.xml
+    update:
+      mode: rss
+  - id: 乙
+    alist: 存储
+    target_dir: /Anime
+    source:
+      source_url: https://example.com/data.json
+      rss_url: https://example.com/rss.xml
+    update:
+      mode: keyword
+      keyword: "2026-4"
+"#;
+        let issues = Config::from_yaml(yaml).unwrap().validate();
+        assert!(
+            issues.iter().all(|issue| !issue.blocking),
+            "共用 UrlTree 挂载路径应允许: {issues:?}"
+        );
+    }
+
+    /// 源路径不允许重复或父子嵌套：存储浏览页靠它反查唯一任务。
+    #[test]
+    fn rejects_duplicate_and_nested_alist2strm_sources() {
+        let yaml = r#"
+alist:
+  - id: 存储
+    base_url: http://a
+alist2strm_tasks:
+  - id: 甲
+    alist: 存储
+    source_dir: /媒体库/动漫
+    target_dir: /strm/动漫
+  - id: 乙
+    alist: 存储
+    source_dir: /媒体库/动漫/
+    target_dir: /strm/动漫2
+  - id: 丙
+    alist: 存储
+    source_dir: /媒体库/动漫/86
+    target_dir: /strm/86
+  - id: 丁
+    alist: 存储
+    source_dir: /媒体库/电影
+    target_dir: /strm/电影
+"#;
+        let issues = Config::from_yaml(yaml).unwrap().validate();
+        let fields: Vec<&str> = issues.iter().map(|issue| issue.field.as_str()).collect();
+        assert!(
+            fields.contains(&"alist2strm_tasks[1].source_dir"),
+            "同一源路径应报重复: {issues:?}"
+        );
+        assert!(
+            fields.contains(&"alist2strm_tasks[2].source_dir"),
+            "父子源路径应报嵌套: {issues:?}"
+        );
+        assert!(
+            !fields.contains(&"alist2strm_tasks[3].source_dir"),
+            "无关源路径不应报错: {issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| { issue.blocking && issue.field == "alist2strm_tasks[2].source_dir" }),
+            "源路径冲突必须阻断启动: {issues:?}"
+        );
+    }
+
+    /// 路径归一与重叠判定的边界：分隔符、`.` / `..`、大小写、相似前缀。
+    #[test]
+    fn normalized_path_keys_and_overlaps() {
+        assert_eq!(
+            normalize_path_key(Path::new("/media/ani/")),
+            normalize_path_key(Path::new("/media//ani"))
+        );
+        assert_eq!(
+            normalize_path_key(Path::new("/media/ani/../ani")),
+            normalize_path_key(Path::new("/media/ani"))
+        );
+        assert_eq!(
+            path_overlap("/media/ani", "/media/ani"),
+            Some(PathOverlap::Same)
+        );
+        assert_eq!(
+            path_overlap("/media", "/media/ani"),
+            Some(PathOverlap::Nested)
+        );
+        assert_eq!(path_overlap("/media", "/media2"), None);
+        if cfg!(windows) {
+            assert_eq!(
+                normalize_path_key(Path::new(r"C:\Media\Ani")),
+                normalize_path_key(Path::new("c:/media/ani"))
+            );
+        }
     }
 }

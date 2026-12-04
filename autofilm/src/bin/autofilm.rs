@@ -56,8 +56,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     info!(timezone = %tz, "使用应用时区");
 
-    // 启动时不因校验问题中断（CLI 用户可能依赖部分可用配置），只提示具体位置。
-    for issue in config.validate() {
+    // 校验问题分两级：
+    // - 输出目录被多个任务共用会让它们互删产物，旧配置也必须硬失败；
+    // - 其余问题（字体、Cron、数值范围等）保留告警，避免历史配置一升级就整体不可用。
+    let issues = config.validate();
+    let blocking: Vec<_> = issues.iter().filter(|issue| issue.blocking).collect();
+    if !blocking.is_empty() {
+        for issue in &blocking {
+            warn!(field = %issue.field, message = %issue.message, "业务配置校验未通过，拒绝启动");
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "业务配置校验未通过：{} 处输出目录被多个任务共用，请先修正 config.yaml 后重新启动（详见上方日志）",
+                blocking.len()
+            ),
+        )
+        .into());
+    }
+    for issue in &issues {
         warn!(field = %issue.field, message = %issue.message, "业务配置校验问题");
     }
     for issue in web.validate() {
