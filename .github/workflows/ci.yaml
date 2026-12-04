@@ -1,9 +1,9 @@
 name: Continuous Integration
 
 # 只在发布新版本（推 `v*.*.*` tag）时跑，日常推送到分支不再触发。
-# 5 个平台的完整单测 + lint 成本不低，而真正需要这道闸门的是「要发出去的包」；
+# 需要这道闸门的是「要发出去的东西」，而现在发布只产出 Docker 镜像，
+# 因此测试平台与镜像平台一一对应，不再为不发布的 macOS / Windows 付构建成本。
 # 日常改动本地跑 `cargo +nightly fmt --check` 与 `cargo test --locked --lib` 即可。
-# 临时需要全平台验证时，在 Actions 页面手动 Run workflow。
 on:
   push:
     tags:
@@ -19,12 +19,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
+        # 与发布镜像的平台保持一致：linux/amd64 对应 ubuntu-latest，
+        # linux/arm64 对应 ubuntu-24.04-arm（GitHub 原生 arm64 runner，不用 QEMU）。
+        # 如需验证非发布平台，临时在本列表补一行（或本地跑 cargo test），
+        # 不要长期保留，否则等于又回到全平台构建。
         os:
           - ubuntu-latest
           - ubuntu-24.04-arm
-          - macos-latest
-          - windows-latest
-          - windows-11-arm
 
     steps:
       - name: Clone Repository
