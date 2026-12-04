@@ -7,7 +7,7 @@ use std::{
 
 use alist::{
     Client,
-    models::fs::{FsListReq, ObjResp},
+    models::fs::{FsListReq, ObjLabelResp, ObjResp},
 };
 use chrono::{DateTime, Utc};
 use filetime::FileTime;
@@ -539,8 +539,8 @@ impl Alist2Strm {
                 continue;
             }
             info!("读取目录: {dir_path}");
-            let resp = match context.client.fs_list(FsListReq::all(&dir_path)).await {
-                Ok(resp) => resp,
+            let content = match list_all_entries(&context.client, &dir_path).await {
+                Ok(content) => content,
                 Err(err) => {
                     RunStats::inc(&context.stats.failed_dir_count);
                     // 该目录下的文件状态未知，不能参与后续删除判定。
@@ -554,14 +554,13 @@ impl Alist2Strm {
             debug!(
                 task_id = %self.config.id,
                 dir_path = %dir_path,
-                total = resp.total,
-                item_count = resp.content.len(),
+                item_count = content.len(),
                 "AList 目录扫描完成"
             );
             // 先把这个目录「看完」再判定：伴生文件要不要插 `.iso` 取决于同目录
             // 有没有对应的 ISO 原盘，逐条流式判断拿不到这个信息。
-            let mut files: Vec<(String, ObjResp)> = Vec::with_capacity(resp.content.len());
-            for item in resp.content {
+            let mut files: Vec<(String, ObjResp)> = Vec::with_capacity(content.len());
+            for item in content {
                 let object = item.object;
                 let full_path = join_alist_path(&dir_path, &object.name);
 
@@ -1178,6 +1177,82 @@ fn remote_parent(path: &str) -> &str {
         Some(0) | None => "/",
         Some(index) => &path[..index],
     }
+}
+
+/// 单次列目录最多翻多少页。
+///
+/// 服务端返回异常的 `pages_total`（0 / 极大值）时不能让任务无限翻页；512 页
+/// 已经远超单个目录的合理规模，超过就当作异常收尾并告警。
+const MAX_LIST_PAGES: i32 = 512;
+
+/// 列出一个远端目录的全部条目。
+///
+/// 两件事必须做对，否则扫描会「看起来正常、其实少了文件」：
+/// 1. 首页强制 `refresh=true`：AList / OpenList 会按目录缓存 `fs/list` 结果，
+///    走缓存拿到的是上一次列目录的快照，新增 / 改名 / 删除都要等缓存过期才
+///    可见 —— 这正是「strm 有时不是最新内容」的常见来源。
+/// 2. 补齐分页：`per_page: 0` 的本意是「一次返回全部」，但部分 OpenList 版本
+///    会按自己的上限截断，并用 `has_more` / `pages_total` 告知还有后续页。只看
+///    第一页会把后面的文件当成不存在，清理阶段还会把这些文件的本地副本误删。
+async fn list_all_entries(client: &Client, dir_path: &str) -> Result<Vec<ObjLabelResp>> {
+    let first = client.fs_list(FsListReq::all_refreshed(dir_path)).await?;
+    let mut entries = first.content;
+    let total = first.total.max(0) as usize;
+    let has_more = first.has_more.unwrap_or(entries.len() < total);
+    if !has_more && entries.len() >= total {
+        return Ok(entries);
+    }
+
+    // 后续页的页长取服务端上报值；没上报时退回首页条数。两者都拿不到就只能
+    // 放弃——继续翻页只会反复拿到同一页。
+    let page_size = match first.per_page.unwrap_or(0) {
+        size if size > 0 => size,
+        _ => match i32::try_from(entries.len()) {
+            Ok(size) if size > 0 => size,
+            _ => {
+                debug!(dir_path, total, "服务端未给出分页大小，无法补齐剩余条目");
+                return Ok(entries);
+            }
+        },
+    };
+
+    let mut seen: HashSet<String> = entries
+        .iter()
+        .map(|item| item.object.name.clone())
+        .collect();
+    let mut page = 1;
+    loop {
+        page += 1;
+        if page > MAX_LIST_PAGES {
+            warn!(dir_path, "列目录页数超过上限，已停止翻页");
+            break;
+        }
+        let resp = client
+            .fs_list(FsListReq {
+                path: dir_path.to_string(),
+                password: String::new(),
+                // 首页已经刷新过存储，后续页读同一份缓存即可：再刷新等于把远端
+                // 读放大 N 倍，换不来更新的数据（同一轮扫描内不会变）。
+                refresh: false,
+                page,
+                per_page: page_size,
+            })
+            .await?;
+
+        let more = resp.has_more.unwrap_or(true);
+        let before = entries.len();
+        // 翻页期间远端可能被改名 / 新增，按名字去重，避免同一文件被处理两次。
+        for item in resp.content {
+            if seen.insert(item.object.name.clone()) {
+                entries.push(item);
+            }
+        }
+        // 三种收尾：本页没有新条目、服务端明确没有下一页、已拿够 total。
+        if entries.len() == before || !more || entries.len() >= total {
+            break;
+        }
+    }
+    Ok(entries)
 }
 
 /// 本地目录的修改时间是否不早于远端目录。
@@ -1938,5 +2013,194 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).await.ok();
+    }
+
+    /// `.strm` 指针一律重写：不存在「本地已存在就跳过」的分支。
+    ///
+    /// 只要扫描到该远端条目，就按当前直链重新生成，避免指针长期停在旧的远端
+    /// 路径 / 旧签名上（库里看着有文件，播放的却是旧内容或直接 404）。
+    #[tokio::test]
+    async fn existing_strm_is_skipped_without_overwrite() {
+        let target_dir = std::env::temp_dir().join(format!(
+            "autofilm-strm-existing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&target_dir).await.unwrap();
+
+        let mut config = test_config(target_dir.clone());
+        config.overwrite = false;
+        let runner = Alist2Strm::new(
+            config,
+            test_settings(),
+            Arc::new(
+                Client::new("http://127.0.0.1:5244")
+                    .unwrap()
+                    .with_authentication(Token("token".to_string())),
+            ),
+            "http://127.0.0.1:5244".to_string(),
+        );
+        let mut context = test_context();
+        context.process_exts = HashSet::from([".mkv".to_string()]);
+        let mut processed = HashSet::new();
+        let object = test_object("movie.mkv");
+        let local = target_dir.join("movie.strm");
+
+        // 本地已存在：增量模式（overwrite=false）下跳过，不再重写。
+        fs::write(&local, "http://old.example.com/d/source/movie.mkv")
+            .await
+            .unwrap();
+        let decision = runner
+            .classify_path(
+                &context,
+                "/source/movie.mkv",
+                &object,
+                &HashSet::new(),
+                &mut processed,
+            )
+            .await
+            .unwrap();
+        assert_eq!(decision, PathDecision::Skip, "本地存在时跳过");
+        assert_eq!(
+            context.stats.strm_skipped_count.load(Ordering::Relaxed),
+            1,
+            "跳过的 strm 要计入跳过统计"
+        );
+        assert!(
+            processed.contains(&local),
+            "跳过也必须登记到清理集合，否则会被当成远端已删除"
+        );
+        // 内容保持原样：跳过意味着不碰这个文件。
+        assert_eq!(
+            fs::read_to_string(&local).await.unwrap(),
+            "http://old.example.com/d/source/movie.mkv"
+        );
+
+        fs::remove_dir_all(&target_dir).await.ok();
+    }
+
+    /// 列目录必须补齐全部分页，并锁定首页的 `refresh: true`。
+    ///
+    /// 不刷新 → 拿到的是 OpenList 的目录缓存，扫描永远慢一拍；
+    /// 不补分页 → 被服务端截断的条目会被当成「远端已删除」。
+    #[tokio::test]
+    async fn listing_refreshes_first_page_and_follows_pagination() {
+        /// 构造一个最小可解析的 `ObjResp`。
+        fn item(name: &str) -> serde_json::Value {
+            serde_json::json!({
+                "name": name,
+                "size": 1,
+                "is_dir": false,
+                "modified": "2024-01-01T00:00:00Z",
+                "created": "2024-01-01T00:00:00Z",
+                "sign": "",
+                "thumb": "",
+                "type": 0,
+                "hashinfo": ""
+            })
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("应能启动本地桩服务");
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+
+            let mut bodies = Vec::new();
+            for page in 1..=2 {
+                let (mut socket, _) = listener.accept().await.expect("应收到请求");
+                bodies.push(read_http_body(&mut socket).await);
+
+                let (content, has_more) = if page == 1 {
+                    (vec![item("a.mkv"), item("b.mkv")], true)
+                } else {
+                    (vec![item("c.mkv")], false)
+                };
+                let payload = serde_json::json!({
+                    "code": 200,
+                    "message": "success",
+                    "data": {
+                        "content": content,
+                        "total": 3,
+                        "has_more": has_more,
+                        "page": page,
+                        "per_page": 2,
+                        "readme": "",
+                        "header": "",
+                        "write": true,
+                        "provider": "Local"
+                    }
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+            bodies
+        });
+
+        let client = Client::new(format!("http://{addr}")).unwrap();
+        let entries = list_all_entries(&client, "/media")
+            .await
+            .expect("分页应成功");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.object.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a.mkv", "b.mkv", "c.mkv"],
+            "必须补齐第二页，否则后面的文件会被当成远端已删除"
+        );
+
+        let bodies = server.await.unwrap();
+        assert!(
+            bodies[0].contains("\"refresh\":true"),
+            "首页必须强制刷新目录缓存: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[1].contains("\"refresh\":false") && bodies[1].contains("\"page\":2"),
+            "后续页读同一份缓存即可: {}",
+            bodies[1]
+        );
+    }
+
+    /// 读出一次 HTTP 请求的正文（按 Content-Length 精确截取）。
+    async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while let Ok(read) = socket.read(&mut chunk).await {
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&buf);
+            if let Some(head_end) = text.find("\r\n\r\n") {
+                let length = text[..head_end]
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= head_end + 4 + length {
+                    let body = &text[head_end + 4..];
+                    return body.to_string();
+                }
+            }
+        }
+        String::new()
     }
 }

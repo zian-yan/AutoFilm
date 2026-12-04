@@ -99,6 +99,19 @@ impl FsListReq {
             per_page: 0,
         }
     }
+
+    /// Build an all-items list request that bypasses the server-side directory cache.
+    ///
+    /// AList / OpenList cache `fs/list` results per directory, so a request without
+    /// `refresh` may return a snapshot that is older than the storage itself. Any
+    /// caller that must act on the *current* state (e.g. scanning to regenerate
+    /// `.strm` files) has to opt in to a refresh explicitly.
+    pub fn all_refreshed(path: impl Into<String>) -> Self {
+        Self {
+            refresh: true,
+            ..Self::all(path)
+        }
+    }
 }
 
 /// Response body for `/api/fs/list`.
@@ -369,6 +382,28 @@ pub(crate) mod tests {
         assert_eq!(obj.obj_type, 2);
         assert_eq!(obj.storage_class.as_deref(), Some("STANDARD"));
         assert!(obj.hash_info.is_some());
+    }
+
+    /// `refresh` 是「绕过服务端目录缓存」的唯一开关，必须真的发出去。
+    #[test]
+    fn fs_list_all_refreshed_sets_refresh_flag() {
+        let cached = FsListReq::all("/media");
+        assert!(!cached.refresh);
+        assert_eq!(cached.page, 1);
+        assert_eq!(cached.per_page, 0);
+
+        let fresh = FsListReq::all_refreshed("/media");
+        assert!(fresh.refresh);
+        assert_eq!(
+            serde_json::to_value(&fresh).unwrap(),
+            serde_json::json!({
+                "path": "/media",
+                "password": "",
+                "refresh": true,
+                "page": 1,
+                "per_page": 0
+            })
+        );
     }
 
     #[test]
