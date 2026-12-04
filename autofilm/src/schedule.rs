@@ -34,12 +34,17 @@ pub type RunFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// 任务执行入口。
 pub type RunFn = Arc<dyn Fn() -> RunFuture + Send + Sync>;
 
+/// 从指定远端目录开始执行整棵子树的入口（仅 Alist2Strm 提供）。
+pub type RunDirFn = Arc<dyn Fn(String) -> RunFuture + Send + Sync>;
+
 /// 一个可在面板上手动触发的任务。
 #[derive(Clone)]
 pub struct RegisteredTask {
     pub module: &'static str,
     pub id: String,
     pub run: RunFn,
+    /// 可选的子树入口；存储浏览页的「运行任务」走这里。
+    pub run_dir: Option<RunDirFn>,
 }
 
 /// 本次调度器构建出的全部可执行任务，键为 `模块:任务 ID`。
@@ -112,6 +117,14 @@ pub fn running_tasks() -> Vec<String> {
 fn with_task_log(run: RunFn, key: String) -> RunFn {
     Arc::new(move || -> RunFuture {
         let future = run();
+        Box::pin(future.instrument(task_log::task_span(&key)))
+    })
+}
+
+/// 给子树执行入口挂上同一个任务日志 span。
+fn with_task_log_dir(run: RunDirFn, key: String) -> RunDirFn {
+    Arc::new(move |dir: String| -> RunFuture {
+        let future = run(dir);
         Box::pin(future.instrument(task_log::task_span(&key)))
     })
 }
@@ -224,10 +237,35 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
         };
         let run = with_task_log(run, task_log::task_key(MODULE_ALIST2STRM, &task_id));
 
+        // 存储浏览页触发的子树运行：复用同一个闸门与任务日志，避免和全量运行并发写。
+        let run_dir: RunDirFn = {
+            let runner = runner.clone();
+            let guard = guard.clone();
+            let task_id = task_id.clone();
+            Arc::new(move |dir: String| {
+                let runner = runner.clone();
+                let guard = guard.clone();
+                let task_id = task_id.clone();
+                Box::pin(async move {
+                    let Some(_slot) = guard.try_acquire() else {
+                        warn!("上一次任务仍在运行，跳过子树局部运行: {task_id}");
+                        return;
+                    };
+                    info!("子树局部运行开始: 任务 {task_id}，目录 {dir}");
+                    match runner.run_dir(&dir).await {
+                        Err(err) => error!("子树局部运行失败: {task_id}（{dir}）: {err}"),
+                        Ok(_) => info!("子树局部运行完成: {task_id}（{dir}）"),
+                    }
+                })
+            })
+        };
+        let run_dir = with_task_log_dir(run_dir, task_log::task_key(MODULE_ALIST2STRM, &task_id));
+
         registry.insert(RegisteredTask {
             module: MODULE_ALIST2STRM,
             id: task_id.clone(),
             run: run.clone(),
+            run_dir: Some(run_dir),
         });
 
         if let Some(cron) = cron {
@@ -307,6 +345,7 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
             module: MODULE_ANI2ALIST,
             id: task_id.clone(),
             run: run.clone(),
+            run_dir: None,
         });
 
         if let Some(cron) = cron {
@@ -403,6 +442,7 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
             module: MODULE_LIBRARY_POSTER,
             id: task_id.clone(),
             run: run.clone(),
+            run_dir: None,
         });
 
         if let Some(cron) = cron {
@@ -445,6 +485,7 @@ mod tests {
             module,
             id: id.to_string(),
             run: Arc::new(|| Box::pin(async {})),
+            run_dir: None,
         }
     }
 

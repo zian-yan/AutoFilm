@@ -66,8 +66,7 @@ impl RetryDirs {
         Self { state_file, dirs }
     }
 
-    /// 空集合，供测试构造 `RunContext` 使用。
-    #[cfg(test)]
+    /// 空集合：局部（子树）运行不需要读写待重扫记录，测试也用它构造上下文。
     pub(super) fn empty() -> Self {
         Self {
             state_file: PathBuf::new(),

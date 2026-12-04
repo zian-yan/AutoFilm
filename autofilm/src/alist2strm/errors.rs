@@ -23,4 +23,6 @@ pub enum Error {
     DownloadTooLarge { size: u64, limit: u64, url: String },
     #[error("计算出的本地路径不在目标目录内: {path}")]
     UnsafeLocalPath { path: PathBuf },
+    #[error("远端路径不在任务扫描目录内: {path}")]
+    UnsafeRemotePath { path: String },
 }

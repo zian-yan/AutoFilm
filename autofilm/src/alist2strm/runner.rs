@@ -87,6 +87,11 @@ struct RunContext {
     process_exts: HashSet<String>,
     sync_ignore_pattern: Option<Regex>,
     stats: Arc<RunStats>,
+    /// 本次运行是否强制重写 `.strm`（子树局部运行为 true）。
+    /// 伴生文件不读这个标记，仍按体积 / 时间判断是否需要重下。
+    force_strm: bool,
+    /// 是否忽略目录时间检查（子树局部运行为 true，保证强制重写覆盖所有子目录）。
+    ignore_dir_time: bool,
     /// 上次任务失败、本轮必须无条件扫描的远端目录。
     retry_dirs: Arc<RetryDirs>,
     /// 本轮出现失败的远端目录（扫描失败 / 文件处理失败），任务结束时落盘。
@@ -180,19 +185,51 @@ impl Alist2Strm {
     /// 收集并处理 BDMV 主片、按需清理本地过期文件。单个远端目录或文件失败会
     /// 记录日志并跳过，初始化和本地清理等关键错误仍会返回给调度器。
     pub async fn run(&self) -> Result<RunSummary> {
-        // 每次 run 都重新创建轻量上下文，确保 base_path 和配置派生项是当前值。
+        self.run_from(&self.config.source_dir.clone(), false).await
+    }
+
+    /// 从指定远端目录开始递归处理整棵子树（存储浏览页的局部运行）。
+    ///
+    /// 与全量运行的差别：强制重写 `.strm`、忽略目录时间检查、不回写目录 mtime、
+    /// 清理严格限定在子树映射出的本地目录内、不改写整任务的待重扫记录。
+    pub async fn run_dir(&self, dir: &str) -> Result<RunSummary> {
+        let root = normalize_remote_dir(dir);
+        if !remote_is_under(&root, &self.config.source_dir) {
+            return Err(Error::UnsafeRemotePath { path: root });
+        }
+        self.run_from(&root, true).await
+    }
+
+    /// 全量与子树运行共用的主体。
+    async fn run_from(&self, scan_root: &str, subtree: bool) -> Result<RunSummary> {
+        // 每次运行都重新创建轻量上下文，确保 base_path 和配置派生项是当前值。
         let stats = Arc::new(RunStats::new());
         self.log_start();
-        // 上次没处理完的目录本轮无条件重扫，避免被「目录时间检查」永久跳过。
-        let retry = Arc::new(RetryDirs::load(&self.config.target_dir, &self.config.id).await);
+        if subtree {
+            info!("子树局部运行根目录: {scan_root}（强制重写 .strm）");
+        }
+
+        // 局部运行不读写整任务的待重扫记录：它只覆盖子树，不能改写其它子树的状态。
+        let retry = if subtree {
+            Arc::new(RetryDirs::empty())
+        } else {
+            Arc::new(RetryDirs::load(&self.config.target_dir, &self.config.id).await)
+        };
         if !retry.is_empty() {
             info!(
                 "上次任务有 {} 个目录未完成，本轮强制重扫，不受目录时间检查影响",
                 retry.len()
             );
         }
-        let context = Arc::new(self.create_context(stats.clone(), retry.clone()).await?);
-        info!(">>> 开始生成");
+        let context = Arc::new(
+            self.create_context(stats.clone(), retry.clone(), subtree, subtree)
+                .await?,
+        );
+        if subtree {
+            info!(">>> 开始生成（子树局部）");
+        } else {
+            info!(">>> 开始生成");
+        }
         let mut processed_local_paths = HashSet::new();
         let mut bdmv_collections: HashMap<String, Vec<(String, ObjResp)>> = HashMap::new();
         // 记录扫描失败的远端目录，用于把对应本地子树排除出删除集合。
@@ -205,6 +242,7 @@ impl Alist2Strm {
         // 第一阶段边遍历远端文件边处理普通文件；BDMV 文件先收集，扫描结束后再选主片处理。
         self.collect_and_process_paths(
             context.clone(),
+            scan_root,
             &mut processed_local_paths,
             &mut bdmv_collections,
             &mut unscanned_dirs,
@@ -213,7 +251,7 @@ impl Alist2Strm {
         )
         .await?;
 
-        if self.config.dir_time_check {
+        if self.config.dir_time_check && !subtree {
             info!(
                 "目录时间检查：跳过 {} 个未变化的目录",
                 time_skipped_dirs.len()
@@ -245,33 +283,47 @@ impl Alist2Strm {
 
         if self.sync_enabled() {
             info!(">>> 开始清理");
-            self.cleanup_after_scan(
-                &context,
-                processed_local_paths,
-                &unscanned_dirs,
-                &time_skipped_dirs,
-            )
-            .await?;
+            if subtree {
+                self.cleanup_subtree(
+                    &context,
+                    scan_root,
+                    processed_local_paths,
+                    &unscanned_dirs,
+                    &time_skipped_dirs,
+                )
+                .await?;
+            } else {
+                self.cleanup_after_scan(
+                    &context,
+                    processed_local_paths,
+                    &unscanned_dirs,
+                    &time_skipped_dirs,
+                )
+                .await?;
+            }
         }
 
         // 目录时间放在最后统一校对：新建/删除子项都会改写父目录 mtime。
-        self.apply_dir_times(dir_times).await;
+        // 子树运行刻意不回写，避免把局部同步伪装成整棵目录都已完成。
+        if !subtree {
+            self.apply_dir_times(dir_times).await;
 
-        // 用本轮结果覆盖待重扫记录：本轮全部成功就删掉文件，避免上轮的记录继续生效。
-        let mut failed_dirs = context.failed_dir_snapshot();
-        failed_dirs.extend(unscanned_dirs.iter().cloned());
-        if let Err(err) = retry.replace(&failed_dirs).await {
-            warn!("写入待重扫记录失败: {err}");
-        }
-        if failed_dirs.is_empty() {
-            if !retry.is_empty() {
-                info!("待重扫目录已全部处理成功，记录已清除");
+            // 用本轮结果覆盖待重扫记录：本轮全部成功就删掉文件，避免上轮的记录继续生效。
+            let mut failed_dirs = context.failed_dir_snapshot();
+            failed_dirs.extend(unscanned_dirs.iter().cloned());
+            if let Err(err) = retry.replace(&failed_dirs).await {
+                warn!("写入待重扫记录失败: {err}");
             }
-        } else {
-            info!(
-                "本轮有 {} 个目录未完成（扫描失败或文件失败），已记录待下次重扫",
-                failed_dirs.len()
-            );
+            if failed_dirs.is_empty() {
+                if !retry.is_empty() {
+                    info!("待重扫目录已全部处理成功，记录已清除");
+                }
+            } else {
+                info!(
+                    "本轮有 {} 个目录未完成（扫描失败或文件失败），已记录待下次重扫",
+                    failed_dirs.len()
+                );
+            }
         }
 
         let summary = stats.summarize(&self.config);
@@ -418,8 +470,94 @@ impl Alist2Strm {
             excluded_prefixes.extend(extra);
         }
 
-        self.cleanup_local_files(context, processed_local_paths, &excluded_prefixes)
-            .await
+        self.cleanup_local_files(
+            context,
+            processed_local_paths,
+            &excluded_prefixes,
+            &self.config.target_dir,
+        )
+        .await
+    }
+
+    /// 把扫描失败 / 被跳过的远端目录映射成本地子树，作为清理排除项。
+    fn excluded_prefixes(
+        &self,
+        unscanned_dirs: &[String],
+        time_skipped_dirs: &[String],
+    ) -> Vec<PathBuf> {
+        unscanned_dirs
+            .iter()
+            .chain(time_skipped_dirs.iter())
+            .filter_map(|dir| {
+                path::local_dir(
+                    &self.config.source_dir,
+                    &self.config.target_dir,
+                    dir,
+                    self.config.flatten_mode,
+                )
+            })
+            .collect()
+    }
+
+    /// 子树局部运行的清理：只删除「当前远端路径映射出的本地子树」里过期的文件。
+    ///
+    /// 绝不复用 `cleanup_after_scan` 的全量差集——那会把兄弟目录的文件当成过期。
+    /// 平铺模式无法给子目录映射独立的本地根，此时直接放弃清理。
+    async fn cleanup_subtree(
+        &self,
+        context: &RunContext,
+        scan_root: &str,
+        processed_local_paths: HashSet<PathBuf>,
+        unscanned_dirs: &[String],
+        time_skipped_dirs: &[String],
+    ) -> Result<()> {
+        if self.config.flatten_mode {
+            warn!("平铺模式无法限定子树边界，局部运行跳过清理");
+            return Ok(());
+        }
+        let Some(local_root) = path::local_dir(
+            &self.config.source_dir,
+            &self.config.target_dir,
+            scan_root,
+            false,
+        ) else {
+            warn!(scan_root, "无法映射当前目录的本地子树，局部运行跳过清理");
+            return Ok(());
+        };
+
+        // 边界校验：本地子树必须真实位于任务输出目录之内。canonicalize 失败
+        // （目录还不存在）时放弃清理，避免对不存在的边界做字符串判断。
+        let (Ok(canonical_target), Ok(canonical_root)) = (
+            std::fs::canonicalize(&self.config.target_dir),
+            std::fs::canonicalize(&local_root),
+        ) else {
+            warn!(
+                scan_root,
+                local_root = %local_root.display(),
+                "本地子树尚未建立或不可访问，局部运行跳过清理"
+            );
+            return Ok(());
+        };
+        if !canonical_root.starts_with(&canonical_target) {
+            warn!(
+                scan_root,
+                local_root = %local_root.display(),
+                target_dir = %self.config.target_dir.display(),
+                "本地子树不在任务输出目录内，局部运行跳过清理"
+            );
+            return Ok(());
+        }
+
+        let excluded_prefixes = self.excluded_prefixes(unscanned_dirs, time_skipped_dirs);
+        // 边界用 canonical 路径校验，实际清理仍用配置路径：processed_local_paths
+        // 是按配置路径拼出来的，换成 canonical 路径会误判差集（如 target_dir 是软链）。
+        self.cleanup_local_files(
+            context,
+            processed_local_paths,
+            &excluded_prefixes,
+            &local_root,
+        )
+        .await
     }
 
     /// 创建本次运行共享的上下文。
@@ -430,6 +568,8 @@ impl Alist2Strm {
         &self,
         stats: Arc<RunStats>,
         retry: Arc<RetryDirs>,
+        force_strm: bool,
+        ignore_dir_time: bool,
     ) -> Result<RunContext> {
         let client = self.client.clone();
         let me = client.me().await?;
@@ -460,6 +600,8 @@ impl Alist2Strm {
             process_exts,
             sync_ignore_pattern,
             stats,
+            force_strm,
+            ignore_dir_time,
             retry_dirs: retry,
             failed_dirs: Mutex::new(HashSet::new()),
             created_dirs: Mutex::new(HashSet::new()),
@@ -500,6 +642,7 @@ impl Alist2Strm {
     async fn collect_and_process_paths(
         &self,
         context: Arc<RunContext>,
+        scan_root: &str,
         processed_local_paths: &mut HashSet<PathBuf>,
         bdmv_collections: &mut HashMap<String, Vec<(String, ObjResp)>>,
         unscanned_dirs: &mut Vec<String>,
@@ -509,9 +652,11 @@ impl Alist2Strm {
         // 使用显式栈递归遍历，避免深层目录导致函数递归过深。
         // 栈元素：目录路径、目录自身的远端修改时间（根目录没有父列表，只能拿到
         // None）、是否强制扫描（上次失败的目录要连整棵子树一起重扫）。
-        let root_force = context.retry_dirs.contains(&self.config.source_dir);
+        // 子树局部运行一律从根目录开始强制扫描，保证「强制重写」不会被目录时间检查挡住。
+        let root_force =
+            context.ignore_dir_time || context.retry_dirs.contains(&self.config.source_dir);
         let mut stack: Vec<(String, Option<DateTime<Utc>>, bool)> =
-            vec![(self.config.source_dir.clone(), None, root_force)];
+            vec![(scan_root.to_string(), None, root_force)];
 
         while let Some((dir_path, remote_modified, force)) = stack.pop() {
             // 目录时间检查：远端目录没变过就整棵子树跳过，省掉逐层列目录的开销。
@@ -520,7 +665,9 @@ impl Alist2Strm {
                 debug!("上次失败目录，强制重扫: {dir_path}");
             } else if context.retry_dirs.has_pending_under(&dir_path) {
                 debug!("子树内有待重扫目录，本轮照常扫描: {dir_path}");
-            } else if self.dir_unchanged(&dir_path, remote_modified).await {
+            } else if !context.ignore_dir_time
+                && self.dir_unchanged(&dir_path, remote_modified).await
+            {
                 RunStats::inc(&context.stats.skipped_dir_count);
                 // 跳过的目录同样没参与扫描，清理时必须排除，否则本地文件会被当成已删除。
                 time_skipped_dirs.push(dir_path.clone());
@@ -694,9 +841,12 @@ impl Alist2Strm {
         let local_path = self.local_path(full_path, &object.name, iso_bases);
         processed_local_paths.insert(local_path.clone());
 
+        // 子树局部运行强制重写 `.strm`：不读本地状态，直接进写盘流程。
+        // 伴生文件不受这个标记影响，仍按体积 / 时间判断是否过期。
+        let force_strm = context.force_strm && self.strm_exts.contains(&suffix);
         // 一次 metadata 同时回答「本地是否存在」和「伴生文件是否过期」，
         // 避免每个文件多付一次 stat。
-        let existing = if self.config.overwrite {
+        let existing = if self.config.overwrite || force_strm {
             None
         } else {
             match fs::metadata(&local_path).await {
@@ -969,13 +1119,17 @@ impl Alist2Strm {
         context: &RunContext,
         processed_local_paths: HashSet<PathBuf>,
         excluded_prefixes: &[PathBuf],
+        local_root: &Path,
     ) -> Result<()> {
         // sync.enabled 开启时，本地多出来的文件会被清理；可配合保护防止大规模误删。
-        info!("检查目录: {}", self.config.target_dir.display());
-        let all_local_files =
-            collect_local_files(&self.config.target_dir, self.config.flatten_mode).await?;
+        // local_root 对全量运行是 target_dir，对子树运行是由当前远端路径映射出的
+        // 那一棵本地子树——所有删除候选都必须落在它里面。
+        info!("检查目录: {}", local_root.display());
+        let all_local_files = collect_local_files(local_root, self.config.flatten_mode).await?;
         let mut files_to_delete = all_local_files
             .difference(&processed_local_paths)
+            // 双重保险：即便 collect_local_files 的边界有偏差，也不删子树外的文件。
+            .filter(|path| path.starts_with(local_root))
             .filter(|path| {
                 !excluded_prefixes
                     .iter()
@@ -1041,9 +1195,7 @@ impl Alist2Strm {
         deleted_parents.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
         let mut visited: HashSet<PathBuf> = HashSet::new();
         for parent in deleted_parents {
-            if let Err(err) =
-                remove_empty_parents(Some(&parent), &self.config.target_dir, &mut visited).await
-            {
+            if let Err(err) = remove_empty_parents(Some(&parent), local_root, &mut visited).await {
                 warn!("清理空目录失败 {}（{err}）", parent.display());
             }
         }
@@ -1177,6 +1329,22 @@ fn remote_parent(path: &str) -> &str {
         Some(0) | None => "/",
         Some(index) => &path[..index],
     }
+}
+
+/// 远端目录的规范化形式：补前导 `/`、去尾 `/`、合并重复 `/`。
+fn normalize_remote_dir(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    format!("/{}", segments.join("/"))
+}
+
+/// `path` 是否等于 `root` 或位于 `root` 之下（按路径段比较，不做字符串前缀）。
+fn remote_is_under(path: &str, root: &str) -> bool {
+    let path = normalize_remote_dir(path);
+    let root = normalize_remote_dir(root);
+    if root == "/" {
+        return true;
+    }
+    path == root || path.starts_with(&format!("{root}/"))
 }
 
 /// 单次列目录最多翻多少页。
@@ -1446,6 +1614,8 @@ mod tests {
             process_exts: HashSet::new(),
             sync_ignore_pattern: None,
             stats: Arc::new(RunStats::new()),
+            force_strm: false,
+            ignore_dir_time: false,
             retry_dirs: Arc::new(RetryDirs::empty()),
             failed_dirs: Mutex::new(HashSet::new()),
             created_dirs: Mutex::new(HashSet::new()),
@@ -2202,5 +2372,266 @@ mod tests {
             }
         }
         String::new()
+    }
+
+    /// 子树运行只接受任务源路径及其后代，避免从浏览页触发任意目录。
+    #[test]
+    fn remote_path_boundary_checks() {
+        assert_eq!(normalize_remote_dir("/媒体库/动漫//"), "/媒体库/动漫");
+        assert!(remote_is_under("/媒体库/动漫/86", "/媒体库/动漫"));
+        assert!(remote_is_under("/媒体库/动漫", "/媒体库/动漫/"));
+        assert!(!remote_is_under("/媒体库/动漫2", "/媒体库/动漫"));
+        assert!(!remote_is_under("/媒体库", "/媒体库/动漫"));
+        assert!(remote_is_under("/任意目录", "/"));
+    }
+
+    #[tokio::test]
+    async fn run_dir_rejects_path_outside_source() {
+        let target = std::env::temp_dir().join(format!(
+            "autofilm-run-dir-boundary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let client = Arc::new(Client::new("http://127.0.0.1:5244").unwrap());
+        let runner = Alist2Strm::new(
+            test_config(target),
+            test_settings(),
+            client,
+            "http://127.0.0.1:5244".to_string(),
+        );
+
+        let err = runner
+            .run_dir("/其它目录")
+            .await
+            .expect_err("源路径之外的目录必须拒绝");
+        assert!(matches!(err, Error::UnsafeRemotePath { .. }), "{err:?}");
+    }
+
+    /// 子树局部运行的强标记：即使本地已有 .strm，也要重写。
+    #[tokio::test]
+    async fn force_strm_bypasses_existing_pointer() {
+        let target = std::env::temp_dir().join(format!(
+            "autofilm-force-strm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&target).await.unwrap();
+
+        let mut config = test_config(target.clone());
+        config.overwrite = false;
+        let client = Arc::new(
+            Client::new("http://127.0.0.1:5244")
+                .unwrap()
+                .with_authentication(Token("token".to_string())),
+        );
+        let runner = Alist2Strm::new(
+            config,
+            test_settings(),
+            client,
+            "http://127.0.0.1:5244".to_string(),
+        );
+        let mut context = test_context();
+        context.process_exts = HashSet::from([".mkv".to_string()]);
+        context.force_strm = true;
+        let local = target.join("movie.strm");
+        fs::write(&local, "http://old.example.com/movie.mkv")
+            .await
+            .unwrap();
+
+        let decision = runner
+            .classify_path(
+                &context,
+                "/source/movie.mkv",
+                &test_object("movie.mkv"),
+                &HashSet::new(),
+                &mut HashSet::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            decision,
+            PathDecision::Process,
+            "强制重写不能跳过已存在文件"
+        );
+
+        fs::remove_dir_all(&target).await.ok();
+    }
+
+    /// 子树清理只碰 local_root 内的过期文件，兄弟目录与 processed 集合都保留。
+    #[tokio::test]
+    async fn subtree_cleanup_never_touches_siblings() {
+        use std::collections::HashSet as StdHashSet;
+
+        let root = std::env::temp_dir().join(format!(
+            "autofilm-subtree-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = root.join("target");
+        let subtree = target.join("show").join("sub");
+        let sibling = target.join("show").join("other");
+        fs::create_dir_all(&subtree).await.unwrap();
+        fs::create_dir_all(&sibling).await.unwrap();
+        let stale = subtree.join("old.strm");
+        let kept = subtree.join("keep.strm");
+        let outside = sibling.join("keep.strm");
+        for path in [&stale, &kept, &outside] {
+            fs::write(path, "old").await.unwrap();
+        }
+
+        let mut config = test_config(target.clone());
+        config.flatten_mode = false;
+        let mut settings = test_settings();
+        settings.sync = None; // 关闭智能保护，直接验证路径边界
+        let client = Arc::new(Client::new("http://127.0.0.1:5244").unwrap());
+        let runner = Alist2Strm::new(
+            config,
+            settings,
+            client,
+            "http://127.0.0.1:5244".to_string(),
+        );
+        let context = test_context();
+        let processed: StdHashSet<PathBuf> = StdHashSet::from([kept.clone()]);
+
+        runner
+            .cleanup_local_files(&context, processed, &[], &subtree)
+            .await
+            .unwrap();
+
+        assert!(
+            !fs::try_exists(&stale).await.unwrap(),
+            "子树内过期文件应删除"
+        );
+        assert!(fs::try_exists(&kept).await.unwrap(), "已处理文件应保留");
+        assert!(
+            fs::try_exists(&outside).await.unwrap(),
+            "兄弟目录的文件绝不能被子树清理碰到"
+        );
+
+        fs::remove_dir_all(&root).await.ok();
+    }
+
+    /// 子树递归：从任意子目录开始，按原任务的 source→target 映射写入整棵子树。
+    #[tokio::test]
+    async fn collect_subtree_recurses_and_maps_relative_paths() {
+        use tokio::io::AsyncWriteExt;
+
+        fn listed(name: &str, is_dir: bool) -> serde_json::Value {
+            serde_json::json!({
+                "name": name,
+                "size": 1,
+                "is_dir": is_dir,
+                "modified": "2024-01-01T00:00:00Z",
+                "created": "2024-01-01T00:00:00Z",
+                "sign": "",
+                "thumb": "",
+                "type": if is_dir { 1 } else { 2 },
+                "hashinfo": "",
+            })
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("应能启动本地桩服务");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("应收到目录请求");
+                let body = read_http_body(&mut socket).await;
+                let remote: serde_json::Value =
+                    serde_json::from_str(&body).expect("合法 JSON 请求体");
+                let content = if remote["path"] == "/source/show" {
+                    vec![listed("a.mkv", false), listed("sub", true)]
+                } else {
+                    vec![listed("b.mkv", false)]
+                };
+                let total = content.len();
+                let payload = serde_json::json!({
+                    "code": 200,
+                    "message": "success",
+                    "data": {
+                        "content": content,
+                        "total": total,
+                        "has_more": false,
+                        "readme": "",
+                        "header": "",
+                        "write": false,
+                        "provider": "Local"
+                    }
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "autofilm-subtree-recurse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = root.join("target");
+        let mut config = test_config(target.clone());
+        config.flatten_mode = false;
+        let base = format!("http://{addr}");
+        let client = Arc::new(Client::new(&base).unwrap());
+        let runner = Alist2Strm::new(config, test_settings(), client, base.clone());
+
+        let mut context = test_context();
+        context.client = Arc::new(Client::new(&base).unwrap());
+        context.server_url = base;
+        context.process_exts = HashSet::from([".mkv".to_string()]);
+        context.force_strm = true;
+
+        let context = Arc::new(context);
+        let mut processed = HashSet::new();
+        let mut bdmv = HashMap::new();
+        let mut unscanned = Vec::new();
+        let mut time_skipped = Vec::new();
+        let mut dir_times = Vec::new();
+        runner
+            .collect_and_process_paths(
+                context,
+                "/source/show",
+                &mut processed,
+                &mut bdmv,
+                &mut unscanned,
+                &mut time_skipped,
+                &mut dir_times,
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert!(
+            fs::try_exists(target.join("show").join("a.strm"))
+                .await
+                .unwrap(),
+            "当前目录文件应写入映射目录"
+        );
+        assert!(
+            fs::try_exists(target.join("show").join("sub").join("b.strm"))
+                .await
+                .unwrap(),
+            "子目录文件应递归写入，且保留相对层级"
+        );
+        assert_eq!(unscanned.len(), 0, "不应有扫描失败目录");
+        fs::remove_dir_all(&root).await.ok();
     }
 }
