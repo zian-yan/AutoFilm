@@ -4,6 +4,8 @@
 #   .github/    —— 仓库级 CI：GitHub Actions 只识别仓库根的 .github/workflows
 
 .workbuddy/
+# IDE 工作区数据（任务、历史、临时产物）：只属于本机，不进仓库
+.codebuddy/
 
 # ---------- AutoFilm：本地配置与运行产物 ----------
 autofilm/config/config.yaml

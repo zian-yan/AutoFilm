@@ -9,6 +9,7 @@
 .github
 .agents
 .workbuddy
+.codebuddy
 
 autofilm/target
 autofilm/alist-client-rs/target
