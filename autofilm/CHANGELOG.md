@@ -7,6 +7,19 @@
 
 > 本仓库从 `v1.0.0` 起重置版本号，作为独立发布线的起点；此前上游（AkimioJR/AutoFilm）的历史版本请查阅 Git 提交记录与上游 Release。
 
+## [3.6.1] - 2026-12-05
+
+### 🐛 修复
+
+- **[Admin]**: 修复存储浏览页搜索框聚焦时出现**双层焦点框**：输入框自身的 `:focus-visible` 光晕与容器焦点环叠加，现统一由容器绘制一圈；同时关闭 `input[type=search]` 的系统外观与原生清除按钮，清空统一走 Esc。地址栏输入框同步修复。
+- **[Admin]**: 存储浏览的目录列表**整行可点**：单击或双击目录行的任意位置都能进入该目录（此前只有目录名可点）；双击的第二击加防抖，避免一次双击连跳两层。
+
+### 🔧 变更
+
+- **[Admin]**: 存储浏览工具条合并为**单行**：存储下拉、地址栏、运行任务、搜索框、统计与动作图标同排，统计位于搜索框之后；窄屏按「存储下拉 → 地址栏 + 动作 → 运行任务 → 搜索 + 统计」分行。
+- **[Admin]**: 移除工具条上的「仅生成本地 strm，不改动远端文件」提示文案。
+- **[Refactor]**: 清理 autofilm 全部源码注释（Rust 87 个文件与前端 JS / CSS / HTML），共 2675 处；配置文件与文档中的注释保留。
+
 ## [3.6.0] - 2026-12-05
 
 ### ✨ 新增
@@ -289,7 +302,8 @@
 
 <!-- 底部对比链接 -->
 
-[Unreleased]: https://github.com/zian-yan/AutoFilm/compare/v3.6.0...HEAD
+[Unreleased]: https://github.com/zian-yan/AutoFilm/compare/v3.6.1...HEAD
+[3.6.1]: https://github.com/zian-yan/AutoFilm/compare/v3.6.0...v3.6.1
 [3.6.0]: https://github.com/zian-yan/AutoFilm/compare/v3.5.0...v3.6.0
 [3.5.0]: https://github.com/zian-yan/AutoFilm/compare/v3.4.0...v3.5.0
 [3.4.0]: https://github.com/zian-yan/AutoFilm/compare/v3.3.2...v3.4.0
