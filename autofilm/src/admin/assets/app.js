@@ -1149,6 +1149,7 @@ const browserState = {
   parent: null,
   entries: [],
   keyword: '',
+  sortKey: 'name',
   sortDesc: false,
   loading: false,
   loaded: false,
@@ -1505,19 +1506,29 @@ function renderBrowserSection(container, section, heading) {
   const table = element('table', 'data-table browser-table');
   const thead = element('thead');
   const headRow = element('tr');
-  const nameHead = element('th', 'col-name');
-  const sort = element('button', 'browser-sort', '名称');
-  sort.type = 'button';
-  sort.title = '按名称排序';
-  sort.addEventListener('click', () => {
-    browserState.sortDesc = !browserState.sortDesc;
-    renderBrowserRows();
-  });
-  nameHead.appendChild(sort);
-  nameHead.setAttribute('aria-sort', 'ascending');
-  headRow.appendChild(nameHead);
-  headRow.appendChild(element('th', 'col-size', '大小'));
-  headRow.appendChild(element('th', 'col-time', '修改时间'));
+  const sortHeads = {};
+  const makeSortHead = (key, label, className) => {
+    const th = element('th', className);
+    const btn = element('button', 'browser-sort', label);
+    btn.type = 'button';
+    btn.title = `按${label}排序`;
+    btn.addEventListener('click', () => {
+      if (browserState.sortKey === key) {
+        browserState.sortDesc = !browserState.sortDesc;
+      } else {
+        browserState.sortKey = key;
+        browserState.sortDesc = false;
+      }
+      renderBrowserRows();
+    });
+    th.appendChild(btn);
+    th.setAttribute('aria-sort', 'none');
+    sortHeads[key] = { th, btn };
+    return th;
+  };
+  headRow.appendChild(makeSortHead('name', '名称', 'col-name'));
+  headRow.appendChild(makeSortHead('size', '大小', 'col-size'));
+  headRow.appendChild(makeSortHead('time', '修改时间', 'col-time'));
   thead.appendChild(headRow);
   table.appendChild(thead);
   const tbody = element('tbody');
@@ -1536,8 +1547,7 @@ function renderBrowserSection(container, section, heading) {
     count,
     search,
     runTask,
-    nameHead,
-    sort,
+    sortHeads,
     tbody,
     scroller,
     pathInput: pathBar.input,
@@ -1747,17 +1757,34 @@ function renderBrowserRows() {
   const matched = keyword
     ? st.entries.filter((entry) => String(entry.name).toLowerCase().includes(keyword))
     : st.entries.slice();
+  const sortKey = st.sortKey;
   matched.sort((left, right) => {
     if (Boolean(left.is_dir) !== Boolean(right.is_dir)) return left.is_dir ? -1 : 1;
-    const order = String(left.name).localeCompare(String(right.name), 'zh-Hans-CN', {
-      numeric: true,
-      sensitivity: 'base',
-    });
+    let order = 0;
+    if (sortKey === 'size') {
+      order = Number(left.size || 0) - Number(right.size || 0);
+    } else if (sortKey === 'time') {
+      order = Number(left.modified || 0) - Number(right.modified || 0);
+    }
+    if (!order) {
+      order = String(left.name).localeCompare(String(right.name), 'zh-Hans-CN', {
+        numeric: true,
+        sensitivity: 'base',
+      });
+    }
     return st.sortDesc ? -order : order;
   });
 
-  view.sort.textContent = st.sortDesc ? '名称 ↓' : '名称 ↑';
-  view.nameHead.setAttribute('aria-sort', st.sortDesc ? 'descending' : 'ascending');
+  const sortLabels = { name: '名称', size: '大小', time: '修改时间' };
+  for (const [key, head] of Object.entries(view.sortHeads)) {
+    const active = key === sortKey;
+    head.btn.textContent = active ? `${sortLabels[key]} ${st.sortDesc ? '↓' : '↑'}` : sortLabels[key];
+    head.btn.classList.toggle('is-active', active);
+    head.th.setAttribute(
+      'aria-sort',
+      active ? (st.sortDesc ? 'descending' : 'ascending') : 'none',
+    );
+  }
 
   const folders = st.entries.filter((entry) => entry.is_dir).length;
   if (!hasStorages) {

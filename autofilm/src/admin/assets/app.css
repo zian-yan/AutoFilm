@@ -1396,7 +1396,8 @@ select.browser-storage {
   transition: color var(--dur-fast) var(--ease);
 }
 
-.browser-sort:hover {
+.browser-sort:hover,
+.browser-sort.is-active {
   color: var(--ink);
 }
 
