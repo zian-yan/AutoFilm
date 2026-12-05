@@ -1,4 +1,3 @@
-
 use std::fmt;
 
 use tracing::{Event, Level, Subscriber};

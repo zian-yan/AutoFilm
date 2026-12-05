@@ -1,4 +1,3 @@
-
 use std::{
     collections::{HashMap, VecDeque},
     fmt::Debug,
@@ -51,7 +50,6 @@ pub fn task_span(key: &str) -> tracing::Span {
 pub fn task_key(module: &str, id: &str) -> String {
     format!("{module}:{id}")
 }
-
 
 pub struct TaskLogStore {
     root: PathBuf,
@@ -240,7 +238,6 @@ fn fnv1a64(text: &str) -> u64 {
     }
     hash
 }
-
 
 #[derive(Clone)]
 struct SpanKey(String);

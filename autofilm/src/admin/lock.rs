@@ -1,4 +1,3 @@
-
 use serde_json::Value;
 
 const TASK_SECTIONS: &[(&str, &str)] = &[

@@ -1,4 +1,3 @@
-
 mod config;
 pub mod logs;
 mod render;
