@@ -1917,7 +1917,7 @@ function renderBrowserRows() {
 
   const sortLabels = { name: '名称', size: '大小', time: '修改时间' };
   for (const [key, head] of Object.entries(view.sortHeads)) {
-    const active = key === sortKey;
+    const active = key === st.sortKey;
     head.btn.textContent = active ? `${sortLabels[key]} ${st.sortDesc ? '↓' : '↑'}` : sortLabels[key];
     head.btn.classList.toggle('is-active', active);
     head.th.setAttribute(
