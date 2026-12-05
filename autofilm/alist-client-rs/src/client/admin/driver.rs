@@ -1,9 +1,13 @@
+use reqwest::Method;
 
 use super::super::Client;
-use crate::error::Result;
-use crate::models::admin::DriverQuery;
-use crate::models::admin::driver::{DriverInfoResp, DriverListResp, DriverNamesResp};
-use reqwest::Method;
+use crate::{
+    error::Result,
+    models::admin::{
+        DriverQuery,
+        driver::{DriverInfoResp, DriverListResp, DriverNamesResp},
+    },
+};
 
 impl Client {
     pub async fn admin_driver_list(&self) -> Result<DriverListResp> {

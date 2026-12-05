@@ -1,10 +1,10 @@
+use reqwest::Method;
 
 use super::Client;
-use crate::error::Result;
-use crate::models::auth::{
-    Generate2FaResp, LoginReq, LoginResp, MeResp, RegisterReq, Verify2FaReq,
+use crate::{
+    error::Result,
+    models::auth::{Generate2FaResp, LoginReq, LoginResp, MeResp, RegisterReq, Verify2FaReq},
 };
-use reqwest::Method;
 
 impl Client {
     pub(crate) async fn login_with(&self, req: LoginReq) -> Result<LoginResp> {

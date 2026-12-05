@@ -1,10 +1,10 @@
+use std::path::{Path, PathBuf};
 
-use super::super::Client;
-use crate::error::Result;
-use crate::models::common::UploadResp;
 use bytes::Bytes;
 use reqwest::multipart::{Form, Part};
-use std::path::{Path, PathBuf};
+
+use super::super::Client;
+use crate::{error::Result, models::common::UploadResp};
 
 impl Client {
     pub async fn upload_put(&self, upload: UploadPut) -> Result<Option<UploadResp>> {

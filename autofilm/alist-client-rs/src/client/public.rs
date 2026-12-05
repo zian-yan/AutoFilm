@@ -1,8 +1,7 @@
+use reqwest::Method;
 
 use super::Client;
-use crate::error::Result;
-use crate::models::public::PublicSettings;
-use reqwest::Method;
+use crate::{error::Result, models::public::PublicSettings};
 
 impl Client {
     pub async fn public_settings(&self) -> Result<PublicSettings> {

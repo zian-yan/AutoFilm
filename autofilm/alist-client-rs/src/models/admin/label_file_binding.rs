@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 
 use crate::models::admin::label::Label;
-use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelFileBindingCreateReq {

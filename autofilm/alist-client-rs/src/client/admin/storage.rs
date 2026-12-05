@@ -1,10 +1,16 @@
+use reqwest::Method;
 
 use super::super::Client;
-use crate::error::Result;
-use crate::models::admin::storage::{Storage, StorageCreateResp, StorageReq};
-use crate::models::admin::{AdminPageQuery, IdQuery};
-use crate::models::common::PageResp;
-use reqwest::Method;
+use crate::{
+    error::Result,
+    models::{
+        admin::{
+            AdminPageQuery, IdQuery,
+            storage::{Storage, StorageCreateResp, StorageReq},
+        },
+        common::PageResp,
+    },
+};
 
 impl Client {
     pub async fn admin_storage_create(&self, req: StorageReq) -> Result<StorageCreateResp> {

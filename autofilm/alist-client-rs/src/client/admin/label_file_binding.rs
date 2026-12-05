@@ -1,12 +1,17 @@
+use reqwest::Method;
 
 use super::super::Client;
-use crate::error::Result;
-use crate::models::admin::label::Label;
-use crate::models::admin::label_file_binding::{
-    FileNameQuery, LabelFileBindingBatchReq, LabelFileBindingBatchResp, LabelFileBindingCreateReq,
-    LabelFileBindingCreateResp, LabelFileBindingDeleteReq, LabelIdQuery, LabeledFile,
+use crate::{
+    error::Result,
+    models::admin::{
+        label::Label,
+        label_file_binding::{
+            FileNameQuery, LabelFileBindingBatchReq, LabelFileBindingBatchResp,
+            LabelFileBindingCreateReq, LabelFileBindingCreateResp, LabelFileBindingDeleteReq,
+            LabelIdQuery, LabeledFile,
+        },
+    },
 };
-use reqwest::Method;
 
 impl Client {
     pub async fn admin_label_file_binding_create(

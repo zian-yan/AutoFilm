@@ -1,12 +1,16 @@
+use reqwest::Method;
 
 use super::super::Client;
-use crate::error::Result;
-use crate::models::admin::label::{
-    Label, LabelCreateReq, LabelDeleteReq, LabelIdResp, LabelUpdateReq,
+use crate::{
+    error::Result,
+    models::{
+        admin::{
+            AdminPageQuery, IdQuery,
+            label::{Label, LabelCreateReq, LabelDeleteReq, LabelIdResp, LabelUpdateReq},
+        },
+        common::PageResp,
+    },
 };
-use crate::models::admin::{AdminPageQuery, IdQuery};
-use crate::models::common::PageResp;
-use reqwest::Method;
 
 impl Client {
     pub async fn admin_label_list(&self, query: AdminPageQuery) -> Result<PageResp<Label>> {

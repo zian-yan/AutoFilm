@@ -1,10 +1,16 @@
+use reqwest::Method;
 
 use super::super::Client;
-use crate::error::Result;
-use crate::models::admin::meta::{Meta, MetaReq};
-use crate::models::admin::{AdminPageQuery, IdQuery};
-use crate::models::common::PageResp;
-use reqwest::Method;
+use crate::{
+    error::Result,
+    models::{
+        admin::{
+            AdminPageQuery, IdQuery,
+            meta::{Meta, MetaReq},
+        },
+        common::PageResp,
+    },
+};
 
 impl Client {
     pub async fn admin_meta_list(&self, query: AdminPageQuery) -> Result<PageResp<Meta>> {

@@ -1,10 +1,12 @@
+use reqwest::Method;
 
 use super::super::Client;
-use crate::error::Result;
-use crate::models::admin::setting::{
-    SetAria2Req, SetQbitReq, Setting, SettingGetQuery, SettingKeyQuery, SettingListQuery,
+use crate::{
+    error::Result,
+    models::admin::setting::{
+        SetAria2Req, SetQbitReq, Setting, SettingGetQuery, SettingKeyQuery, SettingListQuery,
+    },
 };
-use reqwest::Method;
 
 impl Client {
     pub async fn admin_setting_list(&self, query: SettingListQuery) -> Result<Vec<Setting>> {

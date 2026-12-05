@@ -1,10 +1,16 @@
+use reqwest::Method;
 
 use super::super::Client;
-use crate::error::Result;
-use crate::models::admin::IdQuery;
-use crate::models::admin::role::{Role, RoleReq};
-use crate::models::common::PageResp;
-use reqwest::Method;
+use crate::{
+    error::Result,
+    models::{
+        admin::{
+            IdQuery,
+            role::{Role, RoleReq},
+        },
+        common::PageResp,
+    },
+};
 
 impl Client {
     pub async fn admin_role_list(&self) -> Result<PageResp<Role>> {
