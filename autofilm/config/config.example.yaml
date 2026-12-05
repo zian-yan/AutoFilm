@@ -146,11 +146,12 @@ library_poster_tasks:
 # 省略整段时使用内置默认值且 enable=false。
 mediawarp:
   enable: true                              # 由 AutoFilm 托管子进程；关闭时只生成配置文件、不自动重启
-  config_path: mediawarp.yaml               # 相对 config.yaml 所在目录；也可填绝对路径
+  config_path: mediawarp.yaml               # 相对 config.yaml 所在目录；要写绝对路径需先打开 allow_unsafe_paths
   binary: mediawarp                        # 可执行文件，只写名字时按 PATH 查找（容器内 /usr/local/bin/mediawarp）
   extra_args: []                           # 追加在 --config 之后的启动参数，如 ["--debug"]
   startup_timeout_secs: 10                 # 重启后等待端口就绪的秒数
   stop_timeout_secs: 5                     # 旧进程优雅退出的等待秒数
+  allow_unsafe_paths: false                # 默认关闭：binary 只能是可执行名、config_path 必须留在配置目录内；确需绝对路径时再打开
 
   port: 9000                               # MediaWarp 监听端口（需在 compose 中映射出来）
   server:

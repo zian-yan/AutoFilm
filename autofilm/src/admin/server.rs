@@ -14,7 +14,15 @@ use tracing::{error, info, warn};
 use crate::admin::{AdminContext, http, router};
 
 const MAX_CONNECTIONS: usize = 32;
-const ACCEPT_INTERVAL: Duration = Duration::from_millis(80);
+const ACCEPT_INTERVAL: Duration = Duration::from_millis(5);
+/// 单连接最多处理多少个请求，防止 keep-alive 被无限复用。
+const MAX_KEEP_ALIVE_REQUESTS: usize = 100;
+/// 首请求读取上限；与 `http::REQUEST_DEADLINE` 对齐，避免读超时先于死线触发。
+const READ_TIMEOUT: Duration = std::time::Duration::from_secs(20);
+/// 长事务（MediaWarp 重启 + 健康检查）最多等 45 秒，写超时必须更大。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(70);
+/// keep-alive 空闲等待：比首请求短，避免闲连接长期占住工作线程。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct WebHandle {
     pub listen: String,
@@ -92,9 +100,14 @@ fn accept_loop(
         match listener.accept() {
             Ok((stream, peer)) => {
                 if !try_reserve(&active) {
-                    let mut stream = stream;
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                    let _ = http::Response::text(503, "服务繁忙，请稍后重试").write_to(&mut stream);
+                    // 打满时不能在 accept 线程里同步写 503：慢客户端会把整个 accept
+                    // 循环卡住，连「拒绝」都发不出去。
+                    std::thread::spawn(move || {
+                        let mut stream = stream;
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let _ = http::Response::text(503, "服务繁忙，请稍后重试")
+                            .write_to(&mut stream, false);
+                    });
                     continue;
                 }
 
@@ -151,12 +164,47 @@ fn handle_connection(
     ctx: &AdminContext,
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
 
-    let Some(request) = http::read_request(&mut stream, &peer.ip().to_string())? else {
-        return Ok(());
-    };
-    let response = router::dispatch(ctx, &request);
-    response.write_to(&mut stream)
+    let remote = peer.ip().to_string();
+    let mut reader = http::Reader::new();
+    let mut served = 0;
+
+    loop {
+        let outcome = http::read_request(&mut reader, &mut stream, &remote)?;
+        let request = match outcome {
+            http::ReadOutcome::Request(request) => request,
+            http::ReadOutcome::TooLarge { header } => {
+                let (status, message) = if header {
+                    (431, "请求头过大")
+                } else {
+                    (413, "请求体超过上限")
+                };
+                let _ = http::Response::text(status, message).write_to(&mut stream, false);
+                return Ok(());
+            }
+            http::ReadOutcome::Timeout => {
+                let _ = http::Response::text(408, "请求超时").write_to(&mut stream, false);
+                return Ok(());
+            }
+            http::ReadOutcome::Closed => return Ok(()),
+        };
+
+        let mut response = router::dispatch(ctx, &request);
+        if ctx.auth().https() {
+            response = response.with_header("Strict-Transport-Security", "max-age=15552000");
+        }
+
+        served += 1;
+        let keep_alive = http::wants_keep_alive(&request) && served < MAX_KEEP_ALIVE_REQUESTS;
+        response
+            .prepare(&request)
+            .write_to(&mut stream, keep_alive)?;
+        if !keep_alive {
+            return Ok(());
+        }
+
+        stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    }
 }

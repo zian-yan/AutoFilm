@@ -1,4 +1,14 @@
+use std::sync::{Arc, OnceLock};
+
 use serde_json::{Value, json};
+
+/// schema 是编译期常量，序列化一次即可；面板轮询不再为它做深拷贝。
+pub fn schema_json() -> Arc<str> {
+    static CACHE: OnceLock<Arc<str>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| Arc::from(schema().to_string()))
+        .clone()
+}
 
 pub fn schema() -> Value {
     json!({
@@ -270,8 +280,9 @@ pub fn schema() -> Value {
                         "fields": [
                             { "key": "enable", "label": "启用托管（保存后自动重启）", "kind": "bool", "help": "开启后 AutoFilm 会拉起 MediaWarp 子进程；每次配置变化自动重启并通过端口健康检查。关闭时仅生成配置文件，供外部部署方式使用" },
                             { "key": "config_path", "label": "生成配置文件路径", "kind": "text", "required": true, "placeholder": "mediawarp.yaml", "help": "相对 config.yaml 所在目录；默认 mediawarp.yaml，即 config/mediawarp.yaml（容器内 /config/mediawarp.yaml），也可填绝对路径" },
-                            { "key": "binary", "label": "可执行文件", "kind": "text", "required": true, "placeholder": "mediawarp", "help": "只写名字时按 PATH 查找；集成镜像内置 /usr/local/bin/mediawarp" },
+                            { "key": "binary", "label": "可执行文件", "kind": "text", "required": true, "placeholder": "mediawarp", "help": "默认只允许写文件名并按 PATH 查找（集成镜像内置 mediawarp）；要填绝对路径需先打开下方的「允许不安全路径」" },
                             { "key": "extra_args", "label": "附加启动参数", "kind": "list", "placeholder": "--debug", "help": "逗号分隔，追加在 --config 之后" },
+                            { "key": "allow_unsafe_paths", "label": "允许不安全路径", "kind": "bool", "help": "默认关闭：可执行文件只能按 PATH 查找、生成文件只能写在配置目录内。开启后面板账号即可执行任意路径的程序并写入任意文件，仅在确需自定义部署时使用" },
                             { "key": "startup_timeout_secs", "label": "启动等待（秒）", "kind": "number", "min": 1, "max": 60, "step": 1, "help": "重启后等待端口就绪的最长时间，超时自动回滚" },
                             { "key": "stop_timeout_secs", "label": "停止宽限（秒）", "kind": "number", "min": 1, "max": 60, "step": 1, "help": "先发 SIGTERM 让 Go 侧优雅退出，超时才强制结束" }
                         ]
@@ -351,6 +362,9 @@ pub fn schema() -> Value {
                 { "key": "listen", "label": "监听地址", "kind": "text", "required": true, "placeholder": "127.0.0.1:8080", "help": "必须为 ip:port；非回环地址必须设置密码，保存后立即切换监听" },
                 { "key": "username", "label": "用户名", "kind": "text", "help": "登录页的用户名，保存后立即生效" },
                 { "key": "password", "label": "密码", "kind": "secret", "help": "登录页的密码，留空表示保持原密码不变；改动后所有登录会话立即失效" },
+                { "key": "password_clear", "label": "清空密码", "kind": "bool", "help": "勾选并保存会删除访问密码（等价关闭登录页），此后仅允许监听回环地址；保存后本项自动复位" },
+                { "key": "trusted_proxies", "label": "可信代理网段", "kind": "list", "placeholder": "172.18.0.0/16, 10.0.0.1", "help": "逗号分隔的 CIDR 或单个 IP；只有来自这些地址的请求才会采信 X-Forwarded-For / X-Forwarded-Proto，留空表示一律使用 TCP 对端地址" },
+                { "key": "https", "label": "面板经 HTTPS 提供", "kind": "bool", "help": "开启后 Cookie 带 Secure 与 __Host- 前缀并下发 HSTS；仅在反代已终结 TLS 或自身部署 TLS 时开启，否则会登录不上" },
                 { "key": "watch_file", "label": "监听配置文件改动", "kind": "bool", "help": "手工编辑 YAML 后自动触发重载（同时监听 config.yaml 与 web.yaml），开关改动即时生效" }
             ]
         },

@@ -196,6 +196,32 @@ impl Supervisor {
         self.process_cwd().join("logs").join("mediawarp")
     }
 
+    /// 执行前的最后一道闸：未显式放开时，二进制只能是名字、生成文件必须落在配置目录内。
+    fn check_paths(&self, config: &MediaWarpConfig, path: &Path) -> Result<(), String> {
+        if config.allow_unsafe_paths {
+            return Ok(());
+        }
+        if !super::config::is_safe_binary_name(&config.binary) {
+            return Err(format!(
+                "可执行文件 `{}` 含路径成分；默认只允许按 PATH 查找可执行名，如确需自定义路径请在面板打开「允许不安全路径」",
+                config.binary
+            ));
+        }
+        // 词法比较下 `/config/../etc/x` 也算「以 /config 开头」，所以必须单独挡 `..`。
+        if path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+            || !path.starts_with(&self.base_dir)
+        {
+            return Err(format!(
+                "生成文件路径 {} 不在配置目录 {} 内；如确需写到其它位置请在面板打开「允许不安全路径」",
+                path.display(),
+                self.base_dir.display()
+            ));
+        }
+        Ok(())
+    }
+
     fn set_status(&self, update: impl FnOnce(&mut Status)) {
         let mut status = self.status.lock().unwrap_or_else(|err| err.into_inner());
         update(&mut status);
@@ -271,6 +297,9 @@ impl Supervisor {
     ) -> Result<CommitReport, String> {
         let yaml = render::render(config)?;
         let path = self.resolve_path(&config.config_path);
+        // 静态校验已挡过一次；这里在真正写盘/拉起之前再核一遍，避免绕过校验的
+        // 路径（例如直接手改 config.yaml）把面板账号变成任意文件写 / 任意命令执行。
+        self.check_paths(config, &path)?;
         let fingerprint = config.fingerprint();
 
         let existing = match fs::read(&path) {
@@ -452,12 +481,9 @@ impl Supervisor {
         let mut recovered = false;
         if let Some(previous) = undo.previous.clone() {
             if previous.enable {
-                let cwd = self
-                    .base_dir
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or(&self.base_dir)
-                    .to_path_buf();
+                // 与正常路径共用同一个 cwd 计算，避免回滚时 MediaWarp 的相对 logs/
+                // 落到别处（两处各写一遍最容易漂移）。
+                let cwd = self.process_cwd();
                 if let Ok(mut child) = spawn_process(&previous, &path, &cwd) {
                     if wait_healthy(&mut child, &previous).await.is_ok() {
                         let pid = child.id();
@@ -493,6 +519,17 @@ impl Supervisor {
 }
 
 fn spawn_process(config: &MediaWarpConfig, path: &Path, cwd: &Path) -> std::io::Result<Child> {
+    // 执行点的最后一道校验：即使有人绕过静态校验，也不允许把带路径的值直接 exec。
+    if !config.allow_unsafe_paths && !super::config::is_safe_binary_name(&config.binary) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "可执行文件 `{}` 含路径成分；请改用 PATH 中的可执行名，或打开「允许不安全路径」",
+                config.binary
+            ),
+        ));
+    }
+
     // 子进程 cwd 与主进程不同，`--config` 必须用绝对路径；`resolve_path()` 已保证这一点，
     // 这里再兜底一次，避免任何相对路径在子进程里被二次拼接。
     let config_path = if is_fixed_path(path) {
@@ -669,6 +706,48 @@ mod tests {
         assert_eq!(supervisor.status().restart_count, 0);
 
         supervisor.finish().await;
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn refuses_paths_outside_the_config_dir_by_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "autofilm-mw-guard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let supervisor = Supervisor::new(dir.clone());
+
+        let mut config = MediaWarpConfig::default();
+        config.config_path = "../escaped.yaml".to_string();
+        let err = supervisor
+            .commit(&config)
+            .await
+            .expect_err("越界路径应被拒绝");
+        assert!(err.contains("不在配置目录"), "{err}");
+        assert!(
+            !dir.join("..").join("escaped.yaml").exists(),
+            "被拒绝的路径不得落盘"
+        );
+
+        let mut config = MediaWarpConfig::default();
+        config.binary = "/usr/bin/env".to_string();
+        let err = supervisor
+            .commit(&config)
+            .await
+            .expect_err("带路径的可执行文件应被拒绝");
+        assert!(err.contains("可执行文件"), "{err}");
+
+        // 显式打开逃生开关后可以写到配置目录的子目录。
+        let mut config = MediaWarpConfig::default();
+        config.config_path = "sub/mediawarp.yaml".to_string();
+        config.allow_unsafe_paths = true;
+        supervisor.commit(&config).await.expect("放开后应允许");
+
+        supervisor.shutdown().await;
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -40,6 +40,11 @@ pub struct MediaWarpConfig {
     pub startup_timeout_secs: u64,
     /// 停止旧进程时等待优雅退出的最长秒数，超时后强制结束。
     pub stop_timeout_secs: u64,
+    /// 允许 `binary` 带路径、`config_path` 指向配置目录之外。
+    ///
+    /// 默认关闭：面板账号一旦被拿下，`binary` 就等于「主机上任意可执行文件」，
+    /// `config_path` 就等于「任意文件写入」。只有确实需要自定义部署时才打开。
+    pub allow_unsafe_paths: bool,
 
     // ---------------- MediaWarp 原生配置 ----------------
     pub port: u16,
@@ -116,6 +121,7 @@ impl Default for MediaWarpConfig {
             extra_args: Vec::new(),
             startup_timeout_secs: 10,
             stop_timeout_secs: 5,
+            allow_unsafe_paths: false,
             // 以下默认值与 MediaWarp 仓库 config/config.yaml.example 一致。
             port: 9000,
             server: Server::default(),
@@ -217,9 +223,29 @@ impl MediaWarpConfig {
 
         if self.config_path.trim().is_empty() {
             issues.push(issue("config_path", "生成的配置文件路径不能为空"));
+        } else if !self.allow_unsafe_paths && !is_safe_relative_path(&self.config_path) {
+            issues.push(issue(
+                "config_path",
+                "生成的配置文件路径必须留在配置目录内（相对路径，且不含 ..）；需要写入其它位置请打开「允许不安全路径」",
+            ));
         }
         if self.binary.trim().is_empty() {
             issues.push(issue("binary", "MediaWarp 可执行文件名不能为空"));
+        } else if !self.allow_unsafe_paths && !is_safe_binary_name(&self.binary) {
+            issues.push(issue(
+                "binary",
+                "可执行文件只允许写文件名（按 PATH 查找），例如 mediawarp；绝对路径或含目录的路径请打开「允许不安全路径」",
+            ));
+        }
+        if self
+            .extra_args
+            .iter()
+            .any(|arg| arg.chars().any(|ch| ch.is_control()))
+        {
+            issues.push(issue(
+                "extra_args",
+                "附加启动参数不能包含换行或其它控制字符",
+            ));
         }
         if !(1..=60).contains(&self.startup_timeout_secs) {
             issues.push(issue(
@@ -290,6 +316,36 @@ impl MediaWarpConfig {
 
         issues
     }
+}
+
+/// 可执行文件是否只是「一个名字」：不带任何目录分隔符，也不带盘符。
+///
+/// 这类值只能通过 `PATH` 命中，面板账号无法用它指向任意文件。
+pub(crate) fn is_safe_binary_name(binary: &str) -> bool {
+    let binary = binary.trim();
+    if binary.is_empty() || binary.contains('/') || binary.contains('\\') {
+        return false;
+    }
+    // Windows 盘符写法（`C:mediawarp`）也要挡住。
+    !binary.contains(':') && !binary.starts_with('.') && !binary.contains("..")
+}
+
+/// 生成文件路径是否留在配置目录内：相对路径、不含 `..`、不带根。
+pub(crate) fn is_safe_relative_path(path: &str) -> bool {
+    let path = path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    let path = std::path::Path::new(path);
+    if path.is_absolute() || path.has_root() {
+        return false;
+    }
+    path.components().all(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    })
 }
 
 /// 与 Go `url.Parse` + Scheme/Hostname 校验等价的最小检查。
@@ -407,6 +463,49 @@ mod tests {
                 "缺少 {expected}: {fields:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_path_components_unless_explicitly_allowed() {
+        let mut config = MediaWarpConfig::default();
+        config.binary = "/usr/bin/mediawarp".to_string();
+        config.config_path = "../escape.yaml".to_string();
+
+        let fields: Vec<String> = config
+            .validate()
+            .into_iter()
+            .map(|item| item.field)
+            .collect();
+        assert!(
+            fields.contains(&"mediawarp.binary".to_string()),
+            "{fields:?}"
+        );
+        assert!(
+            fields.contains(&"mediawarp.config_path".to_string()),
+            "{fields:?}"
+        );
+
+        config.allow_unsafe_paths = true;
+        assert!(config.validate().is_empty(), "{:?}", config.validate());
+
+        let mut windows = MediaWarpConfig::default();
+        windows.binary = "C:mediawarp.exe".to_string();
+        assert!(!windows.validate().is_empty(), "盘符写法也不能当成纯文件名");
+    }
+
+    #[test]
+    fn rejects_control_characters_in_extra_args() {
+        let mut config = MediaWarpConfig::default();
+        config.extra_args = vec!["--debug".to_string(), "--x\nrm -rf /".to_string()];
+        let fields: Vec<String> = config
+            .validate()
+            .into_iter()
+            .map(|item| item.field)
+            .collect();
+        assert!(
+            fields.contains(&"mediawarp.extra_args".to_string()),
+            "{fields:?}"
+        );
     }
 
     #[test]

@@ -81,11 +81,41 @@ impl<T: Persist> Store<T> {
             .version
     }
 
+    /// 无版本校验地写入（供启动/内部使用）。
     pub fn apply(&self, config: T) -> Result<u64> {
-        config.persist(&self.path)?;
+        let expected = self.version();
+        self.apply_if_version(config, expected)
+            .map_err(|err| match err {
+                ApplyError::Write(message) => {
+                    crate::config::Error::Write(std::io::Error::other(message))
+                }
+                // 刚读过版本，这之间只可能是并发写入；当作写失败返回，调用方会重试。
+                ApplyError::Conflict(_) => {
+                    crate::config::Error::Write(std::io::Error::other("配置版本已被并发修改"))
+                }
+            })
+    }
+
+    /// 版本比对与落盘在同一临界区内完成（compare-and-swap）。
+    ///
+    /// 之前版本校验放在 HTTP 线程、写入放在配置内核任务里，两个并发保存都能通过
+    /// 校验，后到者静默覆盖先到者。这里把「读版本 → 写文件 → 推进版本」串起来，
+    /// 保证同一份 base_version 只会成功一次。
+    pub fn apply_if_version(
+        &self,
+        config: T,
+        expected: u64,
+    ) -> std::result::Result<u64, ApplyError> {
+        let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
+        if state.version != expected {
+            return Err(ApplyError::Conflict(state.version));
+        }
+
+        config
+            .persist(&self.path)
+            .map_err(|err| ApplyError::Write(err.to_string()))?;
         let mtime = file_mtime(&self.path);
 
-        let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
         state.config = config;
         state.version += 1;
         state.applied_mtime = mtime;
@@ -127,6 +157,22 @@ impl<T: Persist> Store<T> {
 pub type ConfigStore = Store<Config>;
 
 pub type WebStore = Store<WebConfig>;
+
+/// `apply_if_version` 的失败原因：版本冲突（409）与写盘失败（500）必须分开。
+#[derive(Debug)]
+pub enum ApplyError {
+    Conflict(u64),
+    Write(String),
+}
+
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(version) => write!(f, "配置版本不匹配（当前 {version}）"),
+            Self::Write(message) => write!(f, "{message}"),
+        }
+    }
+}
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path)
@@ -191,6 +237,28 @@ mod tests {
             !config_text.contains("listen"),
             "config.yaml 不应包含面板字段:\n{config_text}"
         );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn apply_if_version_rejects_stale_writes() {
+        let dir = temp_dir("cas");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let store = ConfigStore::new(path.clone(), Config::default());
+
+        assert_eq!(store.version(), 1);
+        let version = store
+            .apply_if_version(Config::default(), 1)
+            .expect("首次保存应成功");
+        assert_eq!(version, 2);
+
+        match store.apply_if_version(Config::default(), 1) {
+            Err(ApplyError::Conflict(current)) => assert_eq!(current, 2),
+            other => panic!("过期版本必须被拒绝，实际: {other:?}"),
+        }
+        assert_eq!(store.version(), 2, "被拒绝的保存不得推进版本号");
 
         fs::remove_dir_all(&dir).ok();
     }

@@ -97,6 +97,11 @@ impl Config {
                 server.api_key = SECRET_MASK.to_string();
             }
         }
+        // MediaWarp 转发用的媒体服务器 API Key 同样属于凭据：面板、配置导出与
+        // 预览接口都共用 masked()，漏掉这里等于把 Key 明文发给浏览器。
+        if !masked.mediawarp.server.auth.is_empty() {
+            masked.mediawarp.server.auth = SECRET_MASK.to_string();
+        }
         masked
     }
 
@@ -115,6 +120,9 @@ impl Config {
             {
                 server.api_key = old.api_key.clone();
             }
+        }
+        if self.mediawarp.server.auth == SECRET_MASK {
+            self.mediawarp.server.auth = current.mediawarp.server.auth.clone();
         }
     }
 
@@ -794,6 +802,9 @@ mod tests {
             token: Some("tok".to_string()),
             wait_time: 0.0,
         };
+        let mut mediawarp = mediawarp::MediaWarpConfig::default();
+        mediawarp.server.auth = "media-server-key".to_string();
+
         let current = Config {
             alist: vec![alist],
             media_servers: vec![media_server::Config {
@@ -804,12 +815,13 @@ mod tests {
                 user_id: None,
                 timeout: 30,
             }],
+            mediawarp,
             ..Config::default()
         };
 
         let masked = current.masked();
         let yaml = serde_yaml::to_string(&masked).expect("masked config should serialize");
-        for secret in ["p@ss", "123456", "sk-live-abc"] {
+        for secret in ["p@ss", "123456", "sk-live-abc", "media-server-key"] {
             assert!(!yaml.contains(secret), "掩码后不应残留 {secret}:\n{yaml}");
         }
         assert!(yaml.contains(SECRET_MASK));
@@ -820,13 +832,16 @@ mod tests {
         assert_eq!(submitted.alist[0].token.as_deref(), Some("tok"));
         assert_eq!(submitted.alist[0].otp_code.as_deref(), Some("123456"));
         assert_eq!(submitted.media_servers[0].api_key, "sk-live-abc");
+        assert_eq!(submitted.mediawarp.server.auth, "media-server-key");
 
         let mut edited = masked.clone();
         edited.alist[0].password = Some("new".to_string());
         edited.alist[0].token = None;
+        edited.mediawarp.server.auth = "new-key".to_string();
         edited.unmask(&current);
         assert_eq!(edited.alist[0].password.as_deref(), Some("new"));
         assert_eq!(edited.alist[0].token, None);
+        assert_eq!(edited.mediawarp.server.auth, "new-key");
     }
 
     fn parse_example() -> Config {

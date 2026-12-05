@@ -1308,6 +1308,50 @@ select.browser-storage {
   min-width: 520px;
 }
 
+/* 目录列表自身滚动，配合前端窗口化渲染 */
+.browser-table-wrap {
+  max-height: min(68vh, 760px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.browser-table-wrap::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.browser-table-wrap::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: var(--r-pill);
+  background-clip: content-box;
+  background-color: var(--line-strong);
+}
+
+.browser-table-wrap::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 表头吸附在滚动容器顶部 */
+.browser-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface);
+}
+
+.browser-table tbody .browser-spacer-cell {
+  padding: 0;
+  border: 0;
+  height: 0;
+  line-height: 0;
+}
+
+.browser-spacer {
+  pointer-events: none;
+}
+
 .browser-table .col-size,
 .browser-table .col-time {
   width: 1%;

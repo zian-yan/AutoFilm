@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fmt::Write as _,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -10,12 +11,24 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::config::{temp_path, write_private_file};
+use crate::{
+    admin::netmask::Cidr,
+    config::{temp_path, write_private_file},
+};
 
+/// 明文部署（HTTP）使用的会话 Cookie 名。
 pub const SESSION_COOKIE: &str = "autofilm_session";
+/// HTTPS 部署使用的会话 Cookie 名；`__Host-` 前缀强制要求 Secure + Path=/ 且无 Domain。
+pub const HOST_SESSION_COOKIE: &str = "__Host-autofilm_session";
 pub const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_SESSIONS: usize = 128;
-const SESSION_FILE_VERSION: u32 = 1;
+/// 版本 2 起凭据指纹改为「每机盐 + PBKDF2」，旧文件按「没有会话」处理。
+const SESSION_FILE_VERSION: u32 = 2;
+const SALT_BYTES: usize = 16;
+/// PBKDF2 迭代次数：只在登录、启动与换密码时各算一次，不在请求热路径上。
+const CREDENTIAL_ITERATIONS: u32 = 120_000;
+/// 日志字段最大长度，避免超长用户名把单行日志撑爆。
+pub const LOG_FIELD_MAX: usize = 64;
 
 const MAX_FAILURES: u32 = 8;
 const LOCKOUT: Duration = Duration::from_secs(60);
@@ -23,14 +36,70 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(300);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_TRACKED_SOURCES: usize = 4096;
 
+#[derive(Clone)]
 pub struct AuthConfig {
     username: String,
     password: String,
+    trusted_proxies: Vec<Cidr>,
+    https: bool,
 }
 
 impl AuthConfig {
     pub fn new(username: String, password: String) -> Self {
-        Self { username, password }
+        Self {
+            username,
+            password,
+            trusted_proxies: Vec::new(),
+            https: false,
+        }
+    }
+
+    /// 附带面板的传输安全上下文：可信代理网段与「是否经 HTTPS 提供」。
+    pub fn with_security(mut self, trusted_proxies: Vec<Cidr>, https: bool) -> Self {
+        self.trusted_proxies = trusted_proxies;
+        self.https = https;
+        self
+    }
+
+    pub fn trusted_proxies(&self) -> &[Cidr] {
+        &self.trusted_proxies
+    }
+
+    pub fn https(&self) -> bool {
+        self.https
+    }
+
+    /// 限流与审计用的客户端标识。
+    ///
+    /// 只有来自 [`Self::trusted_proxies`] 的对端才采信 `X-Forwarded-For`：链上出现
+    /// 非法地址时整条头作废（宁可退回对端地址，也不按半截链计算出可伪造的 key）。
+    pub fn client_key(&self, peer: &str, forwarded_for: Option<&str>) -> String {
+        let Ok(peer_ip) = peer.parse::<std::net::IpAddr>() else {
+            return peer.to_string();
+        };
+        if self.trusted_proxies.is_empty() {
+            return peer_ip.to_string();
+        }
+
+        let chain = match forwarded_for {
+            Some(value) => {
+                let mut hops = Vec::new();
+                let mut valid = true;
+                for part in value.split(',') {
+                    match part.trim().parse::<std::net::IpAddr>() {
+                        Ok(ip) => hops.push(ip),
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid { hops } else { Vec::new() }
+            }
+            None => Vec::new(),
+        };
+
+        crate::admin::netmask::client_from_chain(peer_ip, &chain, &self.trusted_proxies).to_string()
     }
 
     pub fn enabled(&self) -> bool {
@@ -76,14 +145,18 @@ pub struct SessionStore {
 }
 
 struct SessionState {
-    fingerprint: u64,
+    salt: [u8; SALT_BYTES],
+    fingerprint: String,
     sessions: HashMap<String, u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SessionFile {
     version: u32,
-    credentials: u64,
+    /// 十六进制盐；与 `credentials` 一起决定「凭据是否变过」。
+    #[serde(default)]
+    salt: String,
+    credentials: String,
     sessions: Vec<SessionEntry>,
 }
 
@@ -95,10 +168,12 @@ struct SessionEntry {
 
 impl Default for SessionStore {
     fn default() -> Self {
+        let salt = new_salt();
         Self {
             path: None,
             inner: Mutex::new(SessionState {
-                fingerprint: 0,
+                salt,
+                fingerprint: String::new(),
                 sessions: HashMap::new(),
             }),
         }
@@ -115,14 +190,17 @@ impl SessionStore {
     }
 
     pub fn load(path: Option<PathBuf>, auth: &AuthConfig) -> Self {
-        let fingerprint = auth.fingerprint();
-        let sessions = path
-            .as_deref()
-            .map(|path| read_sessions(path, fingerprint))
-            .unwrap_or_default();
+        let (salt, fingerprint, sessions) = match path.as_deref() {
+            Some(path) => read_sessions(path, auth),
+            None => {
+                let salt = new_salt();
+                (salt, auth.fingerprint(&salt), HashMap::new())
+            }
+        };
         Self {
             path,
             inner: Mutex::new(SessionState {
+                salt,
                 fingerprint,
                 sessions,
             }),
@@ -187,7 +265,9 @@ impl SessionStore {
 
     pub fn reset_for_credentials(&self, auth: &AuthConfig) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.fingerprint = auth.fingerprint();
+            let salt = new_salt();
+            inner.salt = salt;
+            inner.fingerprint = auth.fingerprint(&salt);
             inner.sessions.clear();
             self.persist(&inner);
         }
@@ -214,18 +294,50 @@ impl SessionState {
 }
 
 impl AuthConfig {
-    fn fingerprint(&self) -> u64 {
-        fnv1a(&self.username, &self.password)
+    /// 凭据指纹：每机盐 + PBKDF2-HMAC-SHA256。
+    ///
+    /// 会话文件里存的是这个值而不是明文密码；用慢速派生是为了让「文件外泄 +
+    /// 弱口令」这条路径无法用字典在几分钟内还原出面板密码。
+    fn fingerprint(&self, salt: &[u8; SALT_BYTES]) -> String {
+        let mut secret = Vec::with_capacity(self.username.len() + 1 + self.password.len());
+        secret.extend_from_slice(self.username.as_bytes());
+        secret.push(0);
+        secret.extend_from_slice(self.password.as_bytes());
+
+        let mut out = [0u8; 32];
+        ring::pbkdf2::derive(
+            ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::new(CREDENTIAL_ITERATIONS).unwrap_or(NonZeroU32::MIN),
+            salt,
+            &secret,
+            &mut out,
+        );
+        to_hex(&out)
     }
 }
 
-fn fnv1a(username: &str, password: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in username.bytes().chain([0]).chain(password.bytes()) {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+fn to_hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
     }
-    hash
+    text
+}
+
+fn new_salt() -> [u8; SALT_BYTES] {
+    rand::random()
+}
+
+fn parse_salt(text: &str) -> Option<[u8; SALT_BYTES]> {
+    if text.len() != SALT_BYTES * 2 {
+        return None;
+    }
+    let mut salt = [0u8; SALT_BYTES];
+    for (index, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
+        let chunk = std::str::from_utf8(chunk).ok()?;
+        salt[index] = u8::from_str_radix(chunk, 16).ok()?;
+    }
+    Some(salt)
 }
 
 fn epoch_now() -> u64 {
@@ -235,41 +347,67 @@ fn epoch_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn read_sessions(path: &Path, fingerprint: u64) -> HashMap<String, u64> {
+/// 读出会话文件；任何一项不匹配都返回「空会话 + 新盐」，不会把旧会话当作有效。
+fn read_sessions(
+    path: &Path,
+    auth: &AuthConfig,
+) -> ([u8; SALT_BYTES], String, HashMap<String, u64>) {
+    let fresh = || {
+        let salt = new_salt();
+        (salt, auth.fingerprint(&salt), HashMap::new())
+    };
+
     let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return fresh(),
         Err(err) => {
             warn!(
                 path = %path.display(),
                 error = %err,
                 "读取会话文件失败，本次需要重新登录"
             );
-            return HashMap::new();
+            return fresh();
         }
     };
 
     let Ok(file) = serde_json::from_str::<SessionFile>(&content) else {
         warn!(path = %path.display(), "会话文件格式无效，已忽略并需要重新登录");
-        return HashMap::new();
+        return fresh();
     };
 
-    if file.version != SESSION_FILE_VERSION || file.credentials != fingerprint {
-        return HashMap::new();
+    if file.version != SESSION_FILE_VERSION {
+        warn!(
+            path = %path.display(),
+            version = file.version,
+            "会话文件版本不符（已升级凭据指纹算法），需要重新登录"
+        );
+        return fresh();
+    }
+
+    let Some(salt) = parse_salt(&file.salt) else {
+        warn!(path = %path.display(), "会话文件缺少有效盐，已忽略并需要重新登录");
+        return fresh();
+    };
+    let fingerprint = auth.fingerprint(&salt);
+    if file.credentials != fingerprint {
+        return (salt, fingerprint, HashMap::new());
     }
 
     let now = epoch_now();
-    file.sessions
+    let sessions = file
+        .sessions
         .into_iter()
         .filter(|entry| entry.expires_at > now && !entry.token.is_empty())
         .map(|entry| (entry.token, entry.expires_at))
-        .collect()
+        .collect();
+    (salt, fingerprint, sessions)
 }
 
 fn write_sessions(path: &Path, state: &SessionState) -> std::io::Result<()> {
     let file = SessionFile {
         version: SESSION_FILE_VERSION,
-        credentials: state.fingerprint,
+        salt: to_hex(&state.salt),
+        credentials: state.fingerprint.clone(),
         sessions: state
             .sessions
             .iter()
@@ -288,27 +426,51 @@ fn write_sessions(path: &Path, state: &SessionState) -> std::io::Result<()> {
 
 fn new_token() -> String {
     let bytes: [u8; 32] = rand::random();
-    let mut token = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(token, "{byte:02x}");
-    }
-    token
+    to_hex(&bytes)
 }
 
+/// 同时接受明文与 `__Host-` 两种会话 Cookie 名。
+///
+/// 切换 `web.https` 会改变下发的名字；读取端两种都认，避免「改配置后旧会话
+/// 立刻失效」这种非预期掉线（安全属性仍由写入端决定）。
 pub fn session_from_cookie(header: Option<&str>) -> Option<&str> {
     let header = header?;
+    let mut found = None;
     for pair in header.split(';') {
         let Some((name, value)) = pair.split_once('=') else {
             continue;
         };
-        if name.trim() == SESSION_COOKIE {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(value);
-            }
+        let name = name.trim();
+        if name != SESSION_COOKIE && name != HOST_SESSION_COOKIE {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        // 两种名字同时出现时以 `__Host-` 为准（更严格的那一个）。
+        if name == HOST_SESSION_COOKIE {
+            return Some(value);
+        }
+        found = Some(value);
+    }
+    found
+}
+
+/// 把不可信文本收敛成可安全写入单行日志的字段。
+pub fn sanitize_log_field(text: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_bytes));
+    for ch in text.chars() {
+        if out.len() >= max_bytes {
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
         }
     }
-    None
+    out
 }
 
 pub struct LoginGuard {
@@ -363,8 +525,19 @@ impl LoginGuard {
         let now = Instant::now();
         inner.sweep(now);
 
+        // 表满时必须淘汰一条再记新来源，绝不能「忽略」——忽略等于对新来源永久
+        // 放弃计数，换着地址打就再也不会被锁定。
         if inner.attempts.len() >= MAX_TRACKED_SOURCES && !inner.attempts.contains_key(key) {
-            return;
+            let victim = inner
+                .attempts
+                .iter()
+                .min_by_key(|(_, entry)| entry.first_failure)
+                .map(|(source, _)| source.clone());
+            if let Some(victim) = victim {
+                inner.attempts.remove(&victim);
+            } else {
+                return;
+            }
         }
 
         let entry = inner.attempts.entry(key.to_string()).or_default();
@@ -410,13 +583,14 @@ impl GuardState {
     }
 }
 
+/// 先各自摘要成定长再比较：长度差异不会再通过「提前返回」泄露出去，
+/// 同时对超长输入也保持常数级工作量（不会因为密码很长而逐字节线性变慢）。
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
+    let left = ring::digest::digest(&ring::digest::SHA256, left);
+    let right = ring::digest::digest(&ring::digest::SHA256, right);
 
     let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
+    for (a, b) in left.as_ref().iter().zip(right.as_ref().iter()) {
         diff |= a ^ b;
     }
     diff == 0
@@ -595,9 +769,11 @@ mod tests {
             "文件损坏时面板仍应能签发新会话"
         );
 
+        let salt = new_salt();
         let expired = SessionFile {
             version: SESSION_FILE_VERSION,
-            credentials: auth.fingerprint(),
+            salt: to_hex(&salt),
+            credentials: auth.fingerprint(&salt),
             sessions: vec![SessionEntry {
                 token: "deadbeef".to_string(),
                 expires_at: 1,
@@ -607,6 +783,124 @@ mod tests {
         assert!(!SessionStore::load(Some(path.clone()), &auth).verify("deadbeef"));
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn legacy_session_file_without_salt_is_discarded() {
+        let path = temp_session_path("legacy");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let auth = AuthConfig::new("admin".to_string(), "secret".to_string());
+
+        let legacy = serde_json::json!({
+            "version": 1,
+            "credentials": 42,
+            "sessions": [{ "token": "old-token", "expires_at": u64::MAX }],
+        });
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let store = SessionStore::load(Some(path.clone()), &auth);
+        assert!(!store.verify("old-token"), "旧版会话必须作废");
+        assert!(
+            store.issue().is_some(),
+            "作废旧会话后面板仍应能正常签发新会话"
+        );
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn fingerprint_is_salted_and_slow_to_reverse() {
+        let auth = AuthConfig::new("admin".to_string(), "secret".to_string());
+        let first = auth.fingerprint(&new_salt());
+        let second = auth.fingerprint(&new_salt());
+        assert_ne!(first, second, "不同盐必须得到不同指纹");
+        assert_eq!(first.len(), 64, "摘要应是 32 字节十六进制");
+
+        let fixed = [7u8; SALT_BYTES];
+        assert_eq!(auth.fingerprint(&fixed), auth.fingerprint(&fixed));
+        assert_ne!(
+            auth.fingerprint(&fixed),
+            AuthConfig::new("admin".to_string(), "secret2".to_string()).fingerprint(&fixed)
+        );
+    }
+
+    #[test]
+    fn client_key_only_trusts_configured_proxies() {
+        let trusted = vec![Cidr::parse("172.18.0.0/16").unwrap()];
+        let auth = AuthConfig::new("admin".to_string(), "secret".to_string())
+            .with_security(trusted, false);
+
+        // 单跳：代理直接把自己的客户端写在头里。
+        assert_eq!(
+            auth.client_key("172.18.0.2", Some("203.0.113.9")),
+            "203.0.113.9"
+        );
+        // 多跳：从右往左走，遇到第一个不在可信表里的地址即停。
+        assert_eq!(
+            auth.client_key("172.18.0.2", Some("203.0.113.9, 10.0.0.1")),
+            "10.0.0.1"
+        );
+        assert_eq!(
+            auth.client_key("192.168.1.5", Some("1.2.3.4")),
+            "192.168.1.5",
+            "不可信对端伪造的转发头必须被忽略"
+        );
+        assert_eq!(
+            auth.client_key("172.18.0.2", Some("1.2.3.4, not-an-ip")),
+            "172.18.0.2",
+            "链上出现非法地址时整条头作废"
+        );
+
+        let plain = AuthConfig::new("admin".to_string(), "secret".to_string());
+        assert_eq!(
+            plain.client_key("172.18.0.2", Some("1.2.3.4")),
+            "172.18.0.2"
+        );
+    }
+
+    #[test]
+    fn source_table_never_fails_open() {
+        let guard = LoginGuard::default();
+        {
+            let mut inner = guard.inner.lock().unwrap();
+            for index in 0..MAX_TRACKED_SOURCES {
+                inner.attempts.insert(
+                    format!("10.0.0.{index}"),
+                    Attempt {
+                        failures: 1,
+                        first_failure: Some(Instant::now()),
+                        locked_until: None,
+                    },
+                );
+            }
+        }
+
+        guard.register_failure("203.0.113.9");
+        let inner = guard.inner.lock().unwrap();
+        assert!(
+            inner.attempts.contains_key("203.0.113.9"),
+            "表满时也必须为新来源计数（不得静默丢弃）"
+        );
+        assert_eq!(
+            inner.attempts.len(),
+            MAX_TRACKED_SOURCES,
+            "总数应被限制在上限"
+        );
+    }
+
+    #[test]
+    fn log_field_sanitizes_control_characters() {
+        let cleaned = sanitize_log_field("admin\n伪造行\t结束", LOG_FIELD_MAX);
+        assert!(
+            !cleaned.contains('\n') && !cleaned.contains('\t'),
+            "{cleaned:?}"
+        );
+
+        let long = "a".repeat(LOG_FIELD_MAX * 2);
+        assert_eq!(
+            sanitize_log_field(&long, LOG_FIELD_MAX).len(),
+            LOG_FIELD_MAX
+        );
     }
 
     #[test]
@@ -622,5 +916,20 @@ mod tests {
         assert_eq!(session_from_cookie(Some("autofilm_session=")), None);
         assert_eq!(session_from_cookie(Some("other=1")), None);
         assert_eq!(session_from_cookie(None), None);
+    }
+
+    #[test]
+    fn accepts_both_cookie_names_and_prefers_host_prefix() {
+        assert_eq!(
+            session_from_cookie(Some("__Host-autofilm_session=host-token")),
+            Some("host-token")
+        );
+        assert_eq!(
+            session_from_cookie(Some(
+                "autofilm_session=plain; __Host-autofilm_session=host-token"
+            )),
+            Some("host-token"),
+            "同名同时出现时以更严格的 __Host- 为准"
+        );
     }
 }

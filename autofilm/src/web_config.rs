@@ -3,7 +3,10 @@ use std::{fs, net::SocketAddr, path::Path};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::config::{Result, ValidationIssue, save_atomic, write_skeleton};
+use crate::{
+    admin::netmask::Cidr,
+    config::{Result, ValidationIssue, save_atomic, write_skeleton},
+};
 
 const DEFAULT_WEB_SKELETON: &str = "\
 # AutoFilm Web 管理面板配置（web.yaml）
@@ -21,6 +24,13 @@ listen: 127.0.0.1:8080
 username: \"\"
 # 登录页密码；留空表示不启用登录页，此时只允许监听回环地址。
 password: \"\"
+# 置为 true 并保存，可把上面的 password 清空（等价关闭登录页，仅允许回环监听）。
+password_clear: false
+# 可信反向代理网段（CIDR 或单个 IP），只有来自这些地址的请求才会读取
+# X-Forwarded-For / X-Forwarded-Proto；留空表示不信任任何转发头。
+trusted_proxies: []
+# 面板是否通过 HTTPS 对外提供；开启后 Cookie 带 Secure 与 __Host- 前缀，并下发 HSTS。
+https: false
 # 是否监听配置文件的外部改动并自动热重载（2 秒轮询，同时监听 config.yaml 与 web.yaml）。
 watch_file: true
 ";
@@ -35,6 +45,16 @@ pub struct WebConfig {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// 显式清空密码（等价关闭登录页）。仅用于「有密码 → 无密码」这一条路径，
+    /// 因为面板拿不到真实密码，无法区分「留空表示不修改」与「留空表示清空」。
+    #[serde(default)]
+    pub password_clear: bool,
+    /// 可信反向代理网段；只有来自这些地址的请求才采信转发头。
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    /// 面板是否经 HTTPS 对外提供服务；Cookie 安全属性据此决定，不再由请求头决定。
+    #[serde(default)]
+    pub https: bool,
     #[serde(default = "default_watch_file")]
     pub watch_file: bool,
 }
@@ -46,6 +66,9 @@ impl Default for WebConfig {
             listen: default_web_listen(),
             username: String::new(),
             password: String::new(),
+            password_clear: false,
+            trusted_proxies: Vec::new(),
+            https: false,
             watch_file: default_watch_file(),
         }
     }
@@ -115,7 +138,34 @@ impl WebConfig {
             ));
         }
 
+        if self.password_clear && !self.password.is_empty() {
+            issues.push(ValidationIssue::new(
+                "web.password_clear",
+                "不能同时设置新密码并要求清空密码；请去掉其中一项",
+            ));
+        }
+
+        if let Err((_, raw)) = Cidr::parse_all(self.trusted_proxies.iter().map(String::as_str)) {
+            issues.push(ValidationIssue::new(
+                "web.trusted_proxies",
+                format!("「{raw}」不是合法的 IP 或 CIDR 网段，例如 172.18.0.0/16"),
+            ));
+        }
+
         issues
+    }
+
+    /// 可信反向代理网段；非法条目在校验阶段已被挡住，这里再失败即视为不可信。
+    pub fn trusted_cidrs(&self) -> Vec<Cidr> {
+        Cidr::parse_all(self.trusted_proxies.iter().map(String::as_str)).unwrap_or_default()
+    }
+
+    /// 是否允许面板被非回环地址访问；未设密码时只允许回环。
+    pub fn requires_password_for(&self, listen: &str) -> bool {
+        listen
+            .parse::<SocketAddr>()
+            .map(|addr| !addr.ip().is_loopback())
+            .unwrap_or(true)
     }
 
     pub fn realtime_notes(&self, next: &WebConfig) -> Vec<String> {
@@ -134,6 +184,18 @@ impl WebConfig {
         }
         if self.username != next.username || self.password != next.password {
             notes.push("面板认证信息已立即生效，所有登录会话需重新登录".to_string());
+        }
+        if next.password_clear && self.password != next.password {
+            notes.push("面板访问密码已清空，登录页已关闭；仅允许回环地址访问".to_string());
+        }
+        if self.https != next.https {
+            notes.push(format!(
+                "面板 HTTPS 声明已{}，Cookie 安全属性与登录会话随之下发，请重新登录",
+                if next.https { "开启" } else { "关闭" }
+            ));
+        }
+        if self.trusted_proxies != next.trusted_proxies {
+            notes.push("可信代理网段已更新，客户端地址与登录锁定按新名单解析".to_string());
         }
         if self.watch_file != next.watch_file {
             notes.push(format!(
@@ -251,6 +313,41 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_trusted_proxies_and_clear_conflict() {
+        let web = WebConfig {
+            enable: true,
+            listen: "127.0.0.1:8080".to_string(),
+            password: "secret".to_string(),
+            trusted_proxies: vec!["172.18.0.0/16".to_string(), "not-a-network".to_string()],
+            password_clear: true,
+            ..WebConfig::default()
+        };
+
+        let issues = web.validate();
+        let fields: Vec<&str> = issues.iter().map(|item| item.field.as_str()).collect();
+        assert!(fields.contains(&"web.trusted_proxies"), "{issues:?}");
+        assert!(fields.contains(&"web.password_clear"), "{issues:?}");
+
+        let ok = WebConfig {
+            username: "admin".to_string(),
+            trusted_proxies: vec!["172.18.0.0/16".to_string(), "fd00::/8".to_string()],
+            password_clear: false,
+            ..web.clone()
+        };
+        assert_eq!(ok.trusted_cidrs().len(), 2);
+        assert!(ok.validate().is_empty(), "{:?}", ok.validate());
+    }
+
+    #[test]
+    fn new_fields_default_to_safe_values() {
+        let parsed = WebConfig::from_yaml("enable: true\nlisten: 127.0.0.1:8080\npassword: s\n")
+            .expect("旧版 web.yaml 应能继续解析");
+        assert!(!parsed.password_clear, "缺省不得清空密码");
+        assert!(parsed.trusted_proxies.is_empty(), "缺省不信任任何转发头");
+        assert!(!parsed.https, "缺省按 HTTP 处理");
+    }
+
+    #[test]
     fn saves_and_reloads() {
         let path = temp_web_path("save");
         let web = WebConfig {
@@ -259,6 +356,7 @@ mod tests {
             username: "admin".to_string(),
             password: "secret".to_string(),
             watch_file: false,
+            ..WebConfig::default()
         };
         web.save(&path).unwrap();
         web.save(&path).unwrap();

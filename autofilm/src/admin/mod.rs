@@ -1,7 +1,10 @@
+mod alist_path;
 mod assets;
 pub mod auth;
+mod browse_cache;
 mod http;
 mod lock;
+pub(crate) mod netmask;
 mod router;
 mod schema;
 mod server;
@@ -10,7 +13,7 @@ mod store;
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc as std_mpsc,
     },
@@ -21,7 +24,7 @@ use std::{
 pub use auth::AuthConfig;
 use chrono::Local;
 pub use server::WebHandle;
-pub use store::{ConfigStore, Persist, Snapshot, Store, WebStore};
+pub use store::{ApplyError, ConfigStore, Persist, Snapshot, Store, WebStore};
 use tokio::sync::{mpsc, oneshot};
 use tokio_cron_scheduler::JobScheduler;
 use tracing::{error, info, warn};
@@ -36,6 +39,9 @@ use crate::{
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(crate) const APPLY_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// 面板一次最多并发触发的任务数；`/api/run-all` 会排队而不是把线程池打满。
+const MAX_PANEL_TASKS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloadSource {
@@ -67,6 +73,11 @@ pub enum ApplyOutcome {
     Applied(ApplyReport),
     Rejected(Vec<ValidationIssue>),
     Locked(Vec<String>),
+    /// 提交的 `base_version` 已经过期：别的会话或外部文件先改了一步。
+    Conflict {
+        scope: &'static str,
+        version: u64,
+    },
     Failed(String),
 }
 
@@ -98,11 +109,18 @@ pub struct AdminContext {
     pub mediawarp: Arc<Supervisor>,
     pub guard: auth::LoginGuard,
     pub sessions: auth::SessionStore,
-    pub schema: serde_json::Value,
+    /// 认证配置按版本缓存，避免每个请求都克隆整份 `WebConfig` 并重解析 CIDR。
+    auth_cache: RwLock<Arc<AuthConfig>>,
+    /// `/api/state` 的脱敏序列化结果，按版本命中。
+    state_cache: Mutex<Option<StateSnapshot>>,
+    pub schema_json: Arc<str>,
     pub commands: mpsc::Sender<AdminCommand>,
     pub status: Mutex<RuntimeStatus>,
     pub runners: Mutex<schedule::RunRegistry>,
     pub alist_clients: Mutex<std::collections::HashMap<String, (Arc<alist::Client>, String)>>,
+    pub browse_cache: Arc<browse_cache::BrowseCache>,
+    /// 面板触发任务的全局闸门（信号量），避免一次「运行所有」把运行时压垮。
+    pub task_slots: Arc<tokio::sync::Semaphore>,
     pub tz: chrono_tz::Tz,
     pub handle: tokio::runtime::Handle,
     pub config_path: PathBuf,
@@ -111,14 +129,72 @@ pub struct AdminContext {
     pub started_at: String,
 }
 
+/// `/api/state` 的可缓存部分：版本号与对应的脱敏 JSON。
+#[derive(Clone)]
+pub struct StateSnapshot {
+    pub version: u64,
+    pub web_version: u64,
+    pub config_json: Arc<str>,
+    pub web_json: Arc<str>,
+}
+
 impl AdminContext {
     pub fn web_config(&self) -> WebConfig {
         self.web_store.snapshot().config
     }
 
-    pub fn auth(&self) -> AuthConfig {
+    pub fn auth(&self) -> Arc<AuthConfig> {
+        self.auth_cache
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    /// 面板配置热更新后重建认证缓存（凭据、可信代理或 HTTPS 声明可能都变了）。
+    pub fn refresh_auth(&self) {
         let web = self.web_config();
-        AuthConfig::new(web.username, web.password)
+        let trusted = web.trusted_cidrs();
+        let https = web.https;
+        let auth =
+            Arc::new(AuthConfig::new(web.username, web.password).with_security(trusted, https));
+        *self
+            .auth_cache
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = auth;
+    }
+
+    /// 取（必要时重建）`/api/state` 里的脱敏配置 JSON。
+    pub fn state_snapshot(&self) -> std::result::Result<StateSnapshot, String> {
+        let business = self.store.snapshot();
+        let web = self.web_store.snapshot();
+
+        if let Ok(cache) = self.state_cache.lock()
+            && let Some(entry) = cache.as_ref()
+            && entry.version == business.version
+            && entry.web_version == web.version
+        {
+            return Ok(entry.clone());
+        }
+
+        let config_json: Arc<str> = Arc::from(
+            serde_json::to_string(&business.config.masked())
+                .map_err(|err| format!("序列化业务配置失败: {err}"))?,
+        );
+        let web_json: Arc<str> = Arc::from(
+            serde_json::to_string(&web.config.masked())
+                .map_err(|err| format!("序列化面板配置失败: {err}"))?,
+        );
+
+        let snapshot = StateSnapshot {
+            version: business.version,
+            web_version: web.version,
+            config_json,
+            web_json,
+        };
+        if let Ok(mut cache) = self.state_cache.lock() {
+            *cache = Some(snapshot.clone());
+        }
+        Ok(snapshot)
     }
 
     pub fn web_enabled(&self) -> bool {
@@ -193,11 +269,14 @@ pub enum AdminCommand {
     Apply {
         config: Config,
         source: ReloadSource,
+        /// 面板提交时携带的乐观锁版本；文件/手工重载为 `None`（直接采纳磁盘内容）。
+        expected_version: Option<u64>,
         reply: std_mpsc::SyncSender<ApplyOutcome>,
     },
     ApplyWeb {
         web: WebConfig,
         source: ReloadSource,
+        expected_version: Option<u64>,
         reply: std_mpsc::SyncSender<ApplyOutcome>,
     },
     MediaWarpRestart {
@@ -248,6 +327,11 @@ impl Runtime {
             &auth::AuthConfig::new(web_config.username.clone(), web_config.password.clone()),
         );
 
+        let auth_cache = Arc::new(
+            auth::AuthConfig::new(web_config.username.clone(), web_config.password.clone())
+                .with_security(web_config.trusted_cidrs(), web_config.https),
+        );
+
         let ctx = Arc::new(AdminContext {
             store,
             web_store,
@@ -255,7 +339,9 @@ impl Runtime {
             mediawarp: mediawarp.clone(),
             guard: auth::LoginGuard::default(),
             sessions,
-            schema: schema::schema(),
+            auth_cache: RwLock::new(auth_cache),
+            state_cache: Mutex::new(None),
+            schema_json: schema::schema_json(),
             commands: command_tx,
             status: Mutex::new(RuntimeStatus {
                 scheduled_count,
@@ -263,6 +349,8 @@ impl Runtime {
             }),
             runners: Mutex::new(runners),
             alist_clients: Mutex::new(alist_clients),
+            browse_cache: Arc::new(browse_cache::BrowseCache::new()),
+            task_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PANEL_TASKS)),
             tz,
             handle: tokio::runtime::Handle::current(),
             config_path,
@@ -359,13 +447,19 @@ async fn supervise(
             AdminCommand::Apply {
                 config,
                 source,
+                expected_version,
                 reply,
             } => {
-                let outcome = apply(&ctx, &mut current, tz, config, source).await;
+                let outcome = apply(&ctx, &mut current, tz, config, source, expected_version).await;
                 let _ = reply.send(outcome);
             }
-            AdminCommand::ApplyWeb { web, source, reply } => {
-                let outcome = apply_web(&ctx, web, source);
+            AdminCommand::ApplyWeb {
+                web,
+                source,
+                expected_version,
+                reply,
+            } => {
+                let outcome = apply_web(&ctx, web, source, expected_version);
                 let _ = reply.send(outcome);
             }
             AdminCommand::MediaWarpRestart { reply } => {
@@ -396,8 +490,16 @@ async fn apply(
     tz: chrono_tz::Tz,
     config: Config,
     source: ReloadSource,
+    expected_version: Option<u64>,
 ) -> ApplyOutcome {
     let started = Instant::now();
+
+    // 面板路径必须带版本基线：缺了直接拒绝，绝不能退化成「无校验地覆盖」。
+    if source == ReloadSource::Panel && expected_version.is_none() {
+        let message = "面板保存缺少 base_version".to_string();
+        record_failure(ctx, message.clone(), source);
+        return ApplyOutcome::Failed(message);
+    }
 
     let running = schedule::running_tasks();
     let current_value = serde_json::to_value(&ctx.store.snapshot().config);
@@ -468,19 +570,37 @@ async fn apply(
         }
     }
 
-    let version = if source == ReloadSource::Panel {
-        match ctx.store.apply(config) {
-            Ok(version) => version,
-            Err(err) => {
-                let message = format!("写入业务配置文件失败: {err}");
-                let _ = scheduler.shutdown().await;
-                ctx.mediawarp.undo().await;
-                record_failure(ctx, message.clone(), source);
-                return ApplyOutcome::Failed(message);
+    // 面板保存走 CAS：版本比对与写盘在同一临界区内，并发保存只有一个能成功。
+    let version = match (source, expected_version) {
+        (ReloadSource::Panel, Some(expected)) => {
+            match ctx.store.apply_if_version(config, expected) {
+                Ok(version) => version,
+                Err(ApplyError::Conflict(current)) => {
+                    warn!(expected, current, "业务配置版本已变化，本次保存被拒绝");
+                    let _ = scheduler.shutdown().await;
+                    ctx.mediawarp.undo().await;
+                    return ApplyOutcome::Conflict {
+                        scope: "business",
+                        version: current,
+                    };
+                }
+                Err(ApplyError::Write(err)) => {
+                    let message = format!("写入业务配置文件失败: {err}");
+                    let _ = scheduler.shutdown().await;
+                    ctx.mediawarp.undo().await;
+                    record_failure(ctx, message.clone(), source);
+                    return ApplyOutcome::Failed(message);
+                }
             }
         }
-    } else {
-        ctx.store.adopt(config)
+        (ReloadSource::Panel, None) => {
+            // 面板路径必须带版本号；缺了按「直接采纳」处理会静默覆盖别人的修改。
+            let _ = scheduler.shutdown().await;
+            ctx.mediawarp.undo().await;
+            record_failure(ctx, "面板保存缺少 base_version".to_string(), source);
+            return ApplyOutcome::Failed("面板保存缺少 base_version".to_string());
+        }
+        _ => ctx.store.adopt(config),
     };
 
     ctx.mediawarp.finish().await;
@@ -500,6 +620,10 @@ async fn apply(
             .alist_clients
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        // 客户端换了新配置，旧目录缓存可能对应已失效的凭据/地址，按 alist 失效。
+        for alist_id in clients.keys() {
+            ctx.browse_cache.invalidate_alist(alist_id);
+        }
         *clients = alist_clients_next;
     }
 
@@ -552,8 +676,25 @@ enum ServicePlan {
     },
 }
 
-fn apply_web(ctx: &Arc<AdminContext>, web: WebConfig, source: ReloadSource) -> ApplyOutcome {
+/// 面板配置保存失败的两类原因：版本冲突要回 409，其余按 500 处理。
+enum SaveFailure {
+    Conflict(u64),
+    Message(String),
+}
+
+fn apply_web(
+    ctx: &Arc<AdminContext>,
+    web: WebConfig,
+    source: ReloadSource,
+    expected_version: Option<u64>,
+) -> ApplyOutcome {
     let started = Instant::now();
+
+    if source == ReloadSource::Panel && expected_version.is_none() {
+        let message = "面板保存缺少 base_version".to_string();
+        record_failure(ctx, message.clone(), source);
+        return ApplyOutcome::Failed(message);
+    }
 
     let issues = web.validate();
     if !issues.is_empty() {
@@ -616,17 +757,23 @@ fn apply_web(ctx: &Arc<AdminContext>, web: WebConfig, source: ReloadSource) -> A
         }
     };
 
-    let saved = if source == ReloadSource::Panel {
-        ctx.web_store
-            .apply(web.clone())
-            .map_err(|err| format!("写入面板配置文件失败: {err}"))
-    } else {
-        Ok(ctx.web_store.adopt(web.clone()))
+    let saved = match (source, expected_version) {
+        (ReloadSource::Panel, Some(expected)) => {
+            match ctx.web_store.apply_if_version(web.clone(), expected) {
+                Ok(version) => Ok(version),
+                Err(ApplyError::Conflict(current)) => Err(SaveFailure::Conflict(current)),
+                Err(ApplyError::Write(err)) => {
+                    Err(SaveFailure::Message(format!("写入面板配置文件失败: {err}")))
+                }
+            }
+        }
+        (ReloadSource::Panel, None) => Err(SaveFailure::Message("缺少 base_version".to_string())),
+        _ => Ok(ctx.web_store.adopt(web.clone())),
     };
 
     let version = match saved {
         Ok(version) => version,
-        Err(message) => {
+        Err(failure) => {
             if service_changed {
                 let abandoned = {
                     let mut slot = ctx.web.lock().unwrap_or_else(|err| err.into_inner());
@@ -638,8 +785,22 @@ fn apply_web(ctx: &Arc<AdminContext>, web: WebConfig, source: ReloadSource) -> A
                     handle.stop();
                 }
             }
-            record_failure(ctx, message.clone(), source);
-            return ApplyOutcome::Failed(message);
+            return match failure {
+                SaveFailure::Conflict(version) => {
+                    warn!(
+                        expected = expected_version,
+                        version, "面板配置版本已变化，本次保存被拒绝"
+                    );
+                    ApplyOutcome::Conflict {
+                        scope: "web",
+                        version,
+                    }
+                }
+                SaveFailure::Message(message) => {
+                    record_failure(ctx, message.clone(), source);
+                    ApplyOutcome::Failed(message)
+                }
+            };
         }
     };
 
@@ -654,6 +815,9 @@ fn apply_web(ctx: &Arc<AdminContext>, web: WebConfig, source: ReloadSource) -> A
         ));
         info!("面板认证信息已实时更新，旧登录会话全部失效");
     }
+    // 可信代理网段与 HTTPS 声明也在这份配置里，任何一项变动都要重建认证缓存，
+    // 否则客户端地址解析与 Cookie 安全属性会继续用旧规则。
+    ctx.refresh_auth();
 
     let report = ApplyReport {
         version,
@@ -710,6 +874,28 @@ fn spawn_watcher(ctx: Arc<AdminContext>) -> WatcherHandle {
     WatcherHandle { stop, thread }
 }
 
+/// 一次文件变更的处理结果，决定要不要更新「已见」水位。
+enum WatchResult {
+    /// 已经给出确定结论（成功应用，或内容本身不合法）：更新水位，等下次文件改动再说。
+    Settled,
+    /// 暂时性失败（任务占用、超时、写盘失败）：保留水位，退避后重试。
+    Retry,
+    /// 配置内核已停止，监听线程随之退出。
+    Stop,
+}
+
+const RETRY_BACKOFF: Duration = Duration::from_secs(15);
+
+fn retry_due(slot: &mut Option<Instant>) -> bool {
+    match *slot {
+        Some(at) if Instant::now() < at => false,
+        _ => {
+            *slot = None;
+            true
+        }
+    }
+}
+
 fn watch_loop(ctx: Arc<AdminContext>, stop: Arc<AtomicBool>) {
     info!(
         business = %ctx.config_path.display(),
@@ -717,6 +903,9 @@ fn watch_loop(ctx: Arc<AdminContext>, stop: Arc<AtomicBool>) {
         interval_secs = WATCH_INTERVAL.as_secs(),
         "已启动配置文件变更监听（按 web.watch_file 实时开关）"
     );
+
+    let mut business_retry_at: Option<Instant> = None;
+    let mut web_retry_at: Option<Instant> = None;
 
     'watch: while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(WATCH_INTERVAL);
@@ -728,102 +917,152 @@ fn watch_loop(ctx: Arc<AdminContext>, stop: Arc<AtomicBool>) {
             continue;
         }
 
-        if ctx.store.config_changed_on_disk() {
-            match Config::load(&ctx.config_path) {
-                Ok(config) => {
-                    let (reply, receiver) = std_mpsc::sync_channel(1);
-                    if ctx
-                        .commands
-                        .blocking_send(AdminCommand::Apply {
-                            config,
-                            source: ReloadSource::File,
-                            reply,
-                        })
-                        .is_err()
-                    {
-                        break 'watch;
-                    }
-
-                    match receiver.recv_timeout(APPLY_TIMEOUT) {
-                        Ok(ApplyOutcome::Applied(report)) => info!(
-                            version = report.version,
-                            scheduled_count = report.scheduled_count,
-                            "业务配置文件改动已热重载"
-                        ),
-                        Ok(ApplyOutcome::Rejected(issues)) => warn!(
-                            count = issues.len(),
-                            "业务配置文件改动未通过校验，已保留当前运行配置"
-                        ),
-                        Ok(ApplyOutcome::Failed(message)) => {
-                            warn!(error = %message, "业务配置应用失败，已保留当前运行配置");
-                        }
-                        Ok(ApplyOutcome::Locked(tasks)) => {
-                            warn!(tasks = ?tasks, "业务配置改动了运行中任务，已保留当前运行配置");
-                        }
-                        Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                            warn!("等待业务配置热重载结果超时，已放弃本次等待");
-                        }
-                        Err(std_mpsc::RecvTimeoutError::Disconnected) => break 'watch,
-                    }
-                }
-                Err(err) => {
-                    warn!(
-                        path = %ctx.config_path.display(),
-                        error = %err,
-                        "检测到业务配置变化，但解析失败，已保留当前运行配置"
-                    );
-                }
+        if ctx.store.config_changed_on_disk() && retry_due(&mut business_retry_at) {
+            match reload_business_from_disk(&ctx) {
+                WatchResult::Settled => ctx.store.mark_seen(),
+                WatchResult::Retry => business_retry_at = Some(Instant::now() + RETRY_BACKOFF),
+                WatchResult::Stop => break 'watch,
             }
-            ctx.store.mark_seen();
         }
 
-        if ctx.web_store.config_changed_on_disk() {
-            match WebConfig::load(&ctx.web_config_path) {
-                Ok(web) => {
-                    let (reply, receiver) = std_mpsc::sync_channel(1);
-                    if ctx
-                        .commands
-                        .blocking_send(AdminCommand::ApplyWeb {
-                            web,
-                            source: ReloadSource::File,
-                            reply,
-                        })
-                        .is_err()
-                    {
-                        break 'watch;
-                    }
-
-                    match receiver.recv_timeout(APPLY_TIMEOUT) {
-                        Ok(ApplyOutcome::Applied(_)) => info!(
-                            path = %ctx.web_config_path.display(),
-                            "面板配置文件改动已载入并实时生效"
-                        ),
-                        Ok(ApplyOutcome::Rejected(issues)) => warn!(
-                            count = issues.len(),
-                            "面板配置文件改动未通过校验，已保留当前运行配置"
-                        ),
-                        Ok(ApplyOutcome::Failed(message)) => {
-                            warn!(error = %message, "面板配置保存失败，已保留当前运行配置");
-                        }
-                        Ok(ApplyOutcome::Locked(tasks)) => {
-                            warn!(tasks = ?tasks, "面板配置改动被锁定，已保留当前运行配置");
-                        }
-                        Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                            warn!("等待面板配置保存结果超时，已放弃本次等待");
-                        }
-                        Err(std_mpsc::RecvTimeoutError::Disconnected) => break 'watch,
-                    }
-                }
-                Err(err) => {
-                    warn!(
-                        path = %ctx.web_config_path.display(),
-                        error = %err,
-                        "检测到面板配置变化，但解析失败，已保留当前运行配置"
-                    );
-                }
+        if ctx.web_store.config_changed_on_disk() && retry_due(&mut web_retry_at) {
+            match reload_web_from_disk(&ctx) {
+                WatchResult::Settled => ctx.web_store.mark_seen(),
+                WatchResult::Retry => web_retry_at = Some(Instant::now() + RETRY_BACKOFF),
+                WatchResult::Stop => break 'watch,
             }
-            ctx.web_store.mark_seen();
         }
+    }
+}
+
+/// 读磁盘上的 `config.yaml` 并交给配置内核应用。
+///
+/// 只有「应用成功」与「内容本身不合法」才更新水位：前者说明磁盘与内存一致，
+/// 后者重试也没用（解析/校验失败是确定性的，用户必须再改文件）。
+/// 任务占用、超时、写盘失败都保留水位，退避后自动重试——否则一次临时失败就会
+/// 把用户的修改永久丢掉。
+fn reload_business_from_disk(ctx: &AdminContext) -> WatchResult {
+    let config = match Config::load(&ctx.config_path) {
+        Ok(config) => config,
+        Err(err) => {
+            warn!(
+                path = %ctx.config_path.display(),
+                error = %err,
+                "检测到业务配置变化，但解析失败，已保留当前运行配置"
+            );
+            return WatchResult::Settled;
+        }
+    };
+
+    let (reply, receiver) = std_mpsc::sync_channel(1);
+    if ctx
+        .commands
+        .blocking_send(AdminCommand::Apply {
+            config,
+            source: ReloadSource::File,
+            expected_version: None,
+            reply,
+        })
+        .is_err()
+    {
+        return WatchResult::Stop;
+    }
+
+    match receiver.recv_timeout(APPLY_TIMEOUT) {
+        Ok(ApplyOutcome::Applied(report)) => {
+            info!(
+                version = report.version,
+                scheduled_count = report.scheduled_count,
+                "业务配置文件改动已热重载"
+            );
+            WatchResult::Settled
+        }
+        Ok(ApplyOutcome::Rejected(issues)) => {
+            warn!(
+                count = issues.len(),
+                "业务配置文件改动未通过校验，已保留当前运行配置"
+            );
+            WatchResult::Settled
+        }
+        Ok(ApplyOutcome::Conflict { .. }) => {
+            warn!("文件监听不应出现版本冲突，已按当前磁盘内容重试");
+            WatchResult::Retry
+        }
+        Ok(ApplyOutcome::Failed(message)) => {
+            warn!(error = %message, "业务配置应用失败，将在稍后重试");
+            WatchResult::Retry
+        }
+        Ok(ApplyOutcome::Locked(tasks)) => {
+            warn!(tasks = ?tasks, "业务配置改动了运行中任务，将在任务结束后重试");
+            WatchResult::Retry
+        }
+        Err(std_mpsc::RecvTimeoutError::Timeout) => {
+            warn!("等待业务配置热重载结果超时，将在稍后重试");
+            WatchResult::Retry
+        }
+        Err(std_mpsc::RecvTimeoutError::Disconnected) => WatchResult::Stop,
+    }
+}
+
+fn reload_web_from_disk(ctx: &AdminContext) -> WatchResult {
+    let web = match WebConfig::load(&ctx.web_config_path) {
+        Ok(web) => web,
+        Err(err) => {
+            warn!(
+                path = %ctx.web_config_path.display(),
+                error = %err,
+                "检测到面板配置变化，但解析失败，已保留当前运行配置"
+            );
+            return WatchResult::Settled;
+        }
+    };
+
+    let (reply, receiver) = std_mpsc::sync_channel(1);
+    if ctx
+        .commands
+        .blocking_send(AdminCommand::ApplyWeb {
+            web,
+            source: ReloadSource::File,
+            expected_version: None,
+            reply,
+        })
+        .is_err()
+    {
+        return WatchResult::Stop;
+    }
+
+    match receiver.recv_timeout(APPLY_TIMEOUT) {
+        Ok(ApplyOutcome::Applied(_)) => {
+            info!(
+                path = %ctx.web_config_path.display(),
+                "面板配置文件改动已载入并实时生效"
+            );
+            WatchResult::Settled
+        }
+        Ok(ApplyOutcome::Rejected(issues)) => {
+            warn!(
+                count = issues.len(),
+                "面板配置文件改动未通过校验，已保留当前运行配置"
+            );
+            WatchResult::Settled
+        }
+        Ok(ApplyOutcome::Conflict { .. }) => {
+            warn!("文件监听不应出现版本冲突，已按当前磁盘内容重试");
+            WatchResult::Retry
+        }
+        Ok(ApplyOutcome::Failed(message)) => {
+            warn!(error = %message, "面板配置保存失败，将在稍后重试");
+            WatchResult::Retry
+        }
+        Ok(ApplyOutcome::Locked(tasks)) => {
+            warn!(tasks = ?tasks, "面板配置改动被锁定，将在稍后重试");
+            WatchResult::Retry
+        }
+        Err(std_mpsc::RecvTimeoutError::Timeout) => {
+            warn!("等待面板配置保存结果超时，将在稍后重试");
+            WatchResult::Retry
+        }
+        Err(std_mpsc::RecvTimeoutError::Disconnected) => WatchResult::Stop,
     }
 }
 
@@ -855,6 +1094,19 @@ alist2strm_tasks:
     target_dir: /media/movie
 ";
 
+    /// 能通过校验、且不与其它用例共用任务 ID 的配置，用于版本冲突类用例。
+    const CAS_YAML: &str = "\
+alist:
+  - id: a
+    base_url: http://alist:5244
+alist2strm_tasks:
+  - id: 版本冲突测试
+    cron: 0 0 20 * * *
+    alist: a
+    source_dir: /cas
+    target_dir: /media/cas
+";
+
     fn test_context(dir: &std::path::Path, config: Config) -> Arc<AdminContext> {
         let (tx, _rx) = mpsc::channel(1);
         Arc::new(AdminContext {
@@ -864,11 +1116,18 @@ alist2strm_tasks:
             mediawarp: Arc::new(Supervisor::new(dir.to_path_buf())),
             guard: auth::LoginGuard::default(),
             sessions: auth::SessionStore::new(),
-            schema: serde_json::Value::Null,
+            auth_cache: RwLock::new(Arc::new(auth::AuthConfig::new(
+                String::new(),
+                String::new(),
+            ))),
+            state_cache: Mutex::new(None),
+            schema_json: Arc::from("{}"),
             commands: tx,
             status: Mutex::new(RuntimeStatus::default()),
             runners: Mutex::new(schedule::RunRegistry::default()),
             alist_clients: Mutex::new(HashMap::new()),
+            browse_cache: Arc::new(browse_cache::BrowseCache::new()),
+            task_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PANEL_TASKS)),
             tz: chrono_tz::UTC,
             handle: tokio::runtime::Handle::current(),
             config_path: dir.join("config.yaml"),
@@ -895,7 +1154,15 @@ alist2strm_tasks:
 
         let mut next = current.clone();
         next.alist2strm_tasks[0].source_dir = "/changed".to_string();
-        let outcome = apply(&ctx, &mut None, chrono_tz::UTC, next, ReloadSource::Panel).await;
+        let outcome = apply(
+            &ctx,
+            &mut None,
+            chrono_tz::UTC,
+            next,
+            ReloadSource::Panel,
+            Some(ctx.store.version()),
+        )
+        .await;
 
         match outcome {
             ApplyOutcome::Locked(tasks) => assert_eq!(tasks, vec![key]),
@@ -907,10 +1174,80 @@ alist2strm_tasks:
         drop(slot);
         let mut next = current.clone();
         next.alist2strm_tasks[0].source_dir = "/changed".to_string();
-        let outcome = apply(&ctx, &mut None, chrono_tz::UTC, next, ReloadSource::Panel).await;
+        let outcome = apply(
+            &ctx,
+            &mut None,
+            chrono_tz::UTC,
+            next,
+            ReloadSource::Panel,
+            Some(ctx.store.version()),
+        )
+        .await;
         assert!(
             !matches!(outcome, ApplyOutcome::Locked(_)),
             "任务结束后不应再被锁定: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_base_version_is_reported_as_conflict() {
+        let dir = std::env::temp_dir().join(format!(
+            "autofilm-apply-cas-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let current = Config::from_yaml(CAS_YAML).unwrap();
+        let ctx = test_context(&dir, current.clone());
+
+        let mut next = current.clone();
+        next.alist2strm_tasks[0].source_dir = "/changed".to_string();
+        let outcome = apply(
+            &ctx,
+            &mut None,
+            chrono_tz::UTC,
+            next,
+            ReloadSource::Panel,
+            Some(0),
+        )
+        .await;
+
+        match outcome {
+            ApplyOutcome::Conflict { scope, version } => {
+                assert_eq!(scope, "business");
+                assert_eq!(version, 1, "冲突时应回报当前真实版本");
+            }
+            other => panic!("过期版本必须被拒绝，实际得到: {other:?}"),
+        }
+        assert_eq!(ctx.store.version(), 1, "被拒绝的保存不能推进版本号");
+        assert!(!dir.join("config.yaml").exists(), "被拒绝的保存不能写盘");
+    }
+
+    #[tokio::test]
+    async fn panel_save_without_base_version_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "autofilm-apply-nover-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let current = Config::from_yaml(CAS_YAML).unwrap();
+        let ctx = test_context(&dir, current.clone());
+
+        let outcome = apply(
+            &ctx,
+            &mut None,
+            chrono_tz::UTC,
+            current,
+            ReloadSource::Panel,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ApplyOutcome::Failed(_)),
+            "缺少 base_version 时不得直接采纳: {outcome:?}"
         );
     }
 }

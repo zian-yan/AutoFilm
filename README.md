@@ -92,10 +92,14 @@ docker build -f autofilm/docker/Dockerfile -t autofilm:local .
 
 除跟随上游功能外，本分支主要增加了 **Web 管理面板** 与 **MediaWarp 托管**：
 
-- 面板覆盖 Strm 任务、Ani 任务、媒体服务器、AList 存储与任务日志，配置落盘前有静态校验与乐观锁
+- 面板覆盖 Strm 任务、Ani 任务、媒体服务器、AList 存储与任务日志，配置落盘前有静态校验，
+  保存走**版本比对与写盘同临界区**的乐观锁（并发保存后到者返回 409，不会静默覆盖）
+- 面板认证支持「可信反向代理 + HTTPS 声明」：只有显式配置的代理网段才会采信转发头，
+  安全通道下 Cookie 使用 `__Host-` 前缀；登录失败按真实客户端地址计数并锁定
 - MediaWarp 由 AutoFilm 作为子进程托管：面板里改完配置点「保存并重启」，AutoFilm 渲染出
-  MediaWarp 原生 YAML、原子写入、优雅重启并做健康检查，失败自动回滚
-- 具体行为、配置字段与回滚顺序见 [`autofilm/CHANGELOG.md`](autofilm/CHANGELOG.md)
+  MediaWarp 原生 YAML、原子写入、优雅重启并做健康检查，失败自动回滚；可执行文件与生成路径
+  默认受白名单约束，需要自定义部署时显式打开「允许不安全路径」
+- 具体行为、配置字段、回滚顺序与升级须知见 [`autofilm/CHANGELOG.md`](autofilm/CHANGELOG.md)
 
 # 致谢
 

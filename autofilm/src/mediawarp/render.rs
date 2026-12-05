@@ -58,6 +58,7 @@ impl Doc {
             extra_args: base.extra_args.clone(),
             startup_timeout_secs: base.startup_timeout_secs,
             stop_timeout_secs: base.stop_timeout_secs,
+            allow_unsafe_paths: base.allow_unsafe_paths,
             port: self.port,
             server: self.server,
             log: self.log,
@@ -222,12 +223,15 @@ http_strm:
     fn import_preserves_management_fields() {
         let mut base = MediaWarpConfig::default();
         base.enable = true;
+        // 绝对路径属于「自定义部署」，必须显式打开逃生开关才能通过校验。
+        base.allow_unsafe_paths = true;
         base.binary = "/opt/bin/mediawarp".to_string();
         base.config_path = "/etc/mediawarp.yaml".to_string();
 
         let yaml = render(&MediaWarpConfig::default()).unwrap();
         let parsed = parse_into(&yaml, &base).unwrap();
         assert!(parsed.enable);
+        assert!(parsed.allow_unsafe_paths);
         assert_eq!(parsed.binary, "/opt/bin/mediawarp");
         assert_eq!(parsed.config_path, "/etc/mediawarp.yaml");
     }

@@ -254,10 +254,20 @@ function normalizeWeb(web) {
   const section = state.schema && state.schema.web_section;
   for (const field of (section && section.fields) || []) {
     if (next[field.key] != null) continue;
-    next[field.key] = field.kind === 'bool' ? false : field.kind === 'number' ? 0 : '';
+    next[field.key] = emptyValueForKind(field.kind);
   }
   if (next.password == null) next.password = '';
+  if (next.password_clear == null) next.password_clear = false;
+  if (!Array.isArray(next.trusted_proxies)) next.trusted_proxies = [];
+  if (next.https == null) next.https = false;
   return next;
+}
+
+function emptyValueForKind(kind) {
+  if (kind === 'bool') return false;
+  if (kind === 'list' || kind === 'libraries') return [];
+  if (kind === 'number') return 0;
+  return '';
 }
 
 function serializeOut(config) {
@@ -1157,9 +1167,114 @@ const browserState = {
   seq: 0,
   running: false,
   runSeq: 0,
+  scrollTop: 0,
+  fromCache: false,
 };
 
 let browserView = null;
+
+// —— 目录内存缓存：命中立即渲染，再发后台静默请求校验 ——
+const BROWSER_CACHE_MAX = 50;
+const BROWSER_CACHE_FRESH_MS = 30000;
+const BROWSER_PREFETCH_LIMIT = 2;
+const BROWSER_PREFETCH_DEBOUNCE = 150;
+
+const browserCache = new Map();
+let browserAbort = null;
+let browserPrefetchTimer = null;
+let browserPrefetchActive = 0;
+const browserPrefetchQueued = new Set();
+
+function browserCacheKey(alist, path) {
+  return `${alist || ''}|${path || '/'}`;
+}
+
+function browserCacheGet(alist, path) {
+  const key = browserCacheKey(alist, path);
+  const hit = browserCache.get(key);
+  if (!hit) return null;
+  browserCache.delete(key);
+  browserCache.set(key, hit);
+  return hit;
+}
+
+function browserCacheSet(alist, path, data, previous) {
+  const key = browserCacheKey(alist, path);
+  browserCache.set(key, {
+    entries: data.entries,
+    parent: data.parent,
+    path: data.path,
+    at: Date.now(),
+    scrollTop: previous ? previous.scrollTop : 0,
+  });
+  while (browserCache.size > BROWSER_CACHE_MAX) {
+    browserCache.delete(browserCache.keys().next().value);
+  }
+}
+
+function browserCacheRefreshAt(alist, path) {
+  const key = browserCacheKey(alist, path);
+  const hit = browserCache.get(key);
+  if (!hit) return 0;
+  browserCache.delete(key);
+  browserCache.set(key, hit);
+  return hit.at;
+}
+
+function browserListingSignature(entries) {
+  if (!entries.length) return '0';
+  const first = entries[0];
+  const last = entries[entries.length - 1];
+  return `${entries.length}|${first.name}|${first.modified}|${last.name}|${last.modified}`;
+}
+
+function fetchBrowserListing({ alist, path, refresh }, signal) {
+  return fetch('/api/storage/list', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
+    body: JSON.stringify({ alist, path, refresh: Boolean(refresh) }),
+    cache: 'no-store',
+    signal,
+  }).then(async (response) => {
+    if (redirectIfUnauthorized(response)) throw new Error('unauthorized');
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.message || `读取目录失败（HTTP ${response.status}）`);
+    return {
+      entries: Array.isArray(data.entries) ? data.entries : [],
+      path: data.path || path,
+      parent: data.parent || null,
+      cached: Boolean(data.cached),
+    };
+  });
+}
+
+function scheduleBrowserPrefetch(path) {
+  if (!path) return;
+  window.clearTimeout(browserPrefetchTimer);
+  browserPrefetchTimer = window.setTimeout(() => prefetchBrowser(path), BROWSER_PREFETCH_DEBOUNCE);
+}
+
+function prefetchBrowser(path) {
+  const st = browserState;
+  if (!st.alist || !path) return;
+  const freshAt = browserCacheRefreshAt(st.alist, path);
+  if (freshAt && Date.now() - freshAt < BROWSER_CACHE_FRESH_MS) return;
+
+  const key = browserCacheKey(st.alist, path);
+  if (browserPrefetchQueued.has(key) || browserPrefetchActive >= BROWSER_PREFETCH_LIMIT) return;
+
+  browserPrefetchQueued.add(key);
+  browserPrefetchActive += 1;
+  fetchBrowserListing({ alist: st.alist, path, refresh: false })
+    .then((data) => {
+      browserCacheSet(st.alist, data.path, data, browserCacheGet(st.alist, data.path));
+    })
+    .catch(() => {})
+    .finally(() => {
+      browserPrefetchQueued.delete(key);
+      browserPrefetchActive -= 1;
+    });
+}
 
 function browserStorages() {
   const items = Array.isArray(state.config && state.config.alist) ? state.config.alist : [];
@@ -1438,6 +1553,7 @@ function renderBrowserSection(container, section, heading) {
     browserState.parent = null;
     browserState.keyword = '';
     browserState.entries = [];
+    browserState.scrollTop = 0;
     loadBrowser(false);
   });
 
@@ -1503,6 +1619,14 @@ function renderBrowserSection(container, section, heading) {
   body.appendChild(bar);
 
   const scroller = element('div', 'table-wrap browser-table-wrap');
+  scroller.addEventListener(
+    'scroll',
+    () => {
+      browserState.scrollTop = scroller.scrollTop;
+      scheduleBrowserRender();
+    },
+    { passive: true },
+  );
   const table = element('table', 'data-table browser-table');
   const thead = element('thead');
   const headRow = element('tr');
@@ -1552,6 +1676,8 @@ function renderBrowserSection(container, section, heading) {
     scroller,
     pathInput: pathBar.input,
     pathSynced: browserState.path,
+    scrollPath: null,
+    windowRows: 0,
   };
   if (browserState.alist && !browserState.loaded && !browserState.loading) {
     loadBrowser(false);
@@ -1562,49 +1688,79 @@ function renderBrowserSection(container, section, heading) {
 
 function navigateBrowser(path) {
   closeBrowserPathMenu();
-  browserState.path = path;
-  browserState.keyword = '';
+  const st = browserState;
+  saveBrowserScroll();
+  st.path = path;
+  st.keyword = '';
   if (browserView) browserView.search.value = '';
+  const cached = browserCacheGet(st.alist, path);
+  st.scrollTop = cached && cached.scrollTop ? cached.scrollTop : 0;
   loadBrowser(false);
 }
 
-async function loadBrowser(refresh) {
+function saveBrowserScroll() {
+  const st = browserState;
+  if (!st.alist || !st.path || !browserView) return;
+  const cached = browserCacheGet(st.alist, st.path);
+  if (cached) cached.scrollTop = browserView.scroller.scrollTop;
+}
+
+async function loadBrowser(refresh, options = {}) {
   const st = browserState;
   if (!st.alist) {
     st.entries = [];
     st.error = '';
     st.loading = false;
     st.loaded = true;
+    st.fromCache = false;
     renderBrowserRows();
     return;
   }
 
+  const silent = Boolean(options.silent);
+  const cached = refresh ? null : browserCacheGet(st.alist, st.path);
+
   st.seq += 1;
   const seq = st.seq;
-  st.loading = true;
-  st.error = '';
-  renderBrowserRows();
+  if (browserAbort) browserAbort.abort();
+  const controller = new AbortController();
+  browserAbort = controller;
+
+  if (cached) {
+    // 命中内存缓存：先渲染，再后台静默校验，用户不再等骨架屏
+    st.entries = cached.entries;
+    st.parent = cached.parent;
+    st.error = '';
+    st.loading = false;
+    st.loaded = true;
+    st.fromCache = true;
+    renderBrowserRows();
+  } else {
+    st.loading = true;
+    st.error = '';
+    st.fromCache = false;
+    if (!silent) renderBrowserRows();
+  }
 
   try {
-    const response = await fetch('/api/storage/list', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
-      body: JSON.stringify({ alist: st.alist, path: st.path, refresh: Boolean(refresh) }),
-      cache: 'no-store',
-    });
-    if (redirectIfUnauthorized(response)) return;
-    const data = await response.json().catch(() => ({}));
+    const data = await fetchBrowserListing(
+      { alist: st.alist, path: st.path, refresh },
+      controller.signal,
+    );
     if (seq !== st.seq) return;
-    if (!response.ok) throw new Error(data.message || `读取目录失败（HTTP ${response.status}）`);
 
-    st.entries = Array.isArray(data.entries) ? data.entries : [];
+    st.entries = data.entries;
     st.path = data.path || st.path;
-    st.parent = data.parent || null;
+    st.parent = data.parent;
+    st.fromCache = false;
+    browserCacheSet(st.alist, st.path, data, cached);
     if (refresh) toast('ok', `已刷新：${st.path}`);
   } catch (err) {
-    if (seq !== st.seq) return;
-    st.entries = [];
-    st.error = err.message || '读取目录失败';
+    if (seq !== st.seq || err.name === 'AbortError') return;
+    if (!cached) {
+      st.entries = [];
+      st.error = err.message || '读取目录失败';
+    }
   } finally {
     if (seq === st.seq) {
       st.loading = false;
@@ -1684,6 +1840,9 @@ function browserRow(entry) {
       browserRowClickAt = now;
       navigateBrowser(entry.path);
     });
+    // 悬停/聚焦预取：点击时大概率已经命中缓存
+    row.addEventListener('pointerenter', () => scheduleBrowserPrefetch(entry.path), { passive: true });
+    name.addEventListener('focus', () => scheduleBrowserPrefetch(entry.path));
   }
   name.appendChild(icon(entry.is_dir ? 'folder' : 'file-text'));
   name.appendChild(element('span', 'browser-name-text', entry.name));
@@ -1754,26 +1913,7 @@ function renderBrowserRows() {
   view.runTask.lastChild.textContent = st.running ? '已触发…' : '运行任务';
 
   const keyword = st.keyword.trim().toLowerCase();
-  const matched = keyword
-    ? st.entries.filter((entry) => String(entry.name).toLowerCase().includes(keyword))
-    : st.entries.slice();
-  const sortKey = st.sortKey;
-  matched.sort((left, right) => {
-    if (Boolean(left.is_dir) !== Boolean(right.is_dir)) return left.is_dir ? -1 : 1;
-    let order = 0;
-    if (sortKey === 'size') {
-      order = Number(left.size || 0) - Number(right.size || 0);
-    } else if (sortKey === 'time') {
-      order = Number(left.modified || 0) - Number(right.modified || 0);
-    }
-    if (!order) {
-      order = String(left.name).localeCompare(String(right.name), 'zh-Hans-CN', {
-        numeric: true,
-        sensitivity: 'base',
-      });
-    }
-    return st.sortDesc ? -order : order;
-  });
+  const matched = browserRowsFor(st);
 
   const sortLabels = { name: '名称', size: '大小', time: '修改时间' };
   for (const [key, head] of Object.entries(view.sortHeads)) {
@@ -1798,6 +1938,14 @@ function renderBrowserRows() {
   }
 
   view.scroller.classList.toggle('is-refreshing', st.loading && st.entries.length > 0);
+
+  // 目录切换时把滚动位置同步到容器（返回上一级会恢复原来的位置）
+  if (view.scrollPath !== st.path) {
+    view.scrollPath = st.path;
+    view.scroller.scrollTop = st.scrollTop || 0;
+    st.scrollTop = view.scroller.scrollTop;
+  }
+
   view.tbody.textContent = '';
   if (!hasStorages) {
     view.tbody.appendChild(
@@ -1821,7 +1969,115 @@ function renderBrowserRows() {
     );
     return;
   }
-  for (const entry of matched) view.tbody.appendChild(browserRow(entry));
+  renderBrowserWindow(view, matched);
+}
+
+// —— 窗口化渲染：只画可视区 ± overscan 的行，5000 项目录也不卡主线程 ——
+const BROWSER_ROW_HEIGHT_FALLBACK = 56;
+const BROWSER_OVERSCAN = 10;
+let browserMeasuredRowHeight = 0;
+let browserRenderScheduled = false;
+let browserRowsCache = null;
+
+function browserRowHeight() {
+  if (browserMeasuredRowHeight > 0) return browserMeasuredRowHeight;
+  return BROWSER_ROW_HEIGHT_FALLBACK;
+}
+
+function measureBrowserRowHeight(view) {
+  if (browserMeasuredRowHeight > 0) return;
+  const probe = view.tbody.querySelector('tr.browser-row, tr.browser-row.is-skeleton');
+  const height = probe ? probe.getBoundingClientRect().height : 0;
+  if (height > 0) browserMeasuredRowHeight = height;
+}
+
+function browserRowsFor(st) {
+  const keyword = st.keyword.trim().toLowerCase();
+  const cache = browserRowsCache;
+  if (
+    cache &&
+    cache.source === st.entries &&
+    cache.keyword === keyword &&
+    cache.sortKey === st.sortKey &&
+    cache.sortDesc === st.sortDesc
+  ) {
+    return cache.rows;
+  }
+
+  const rows = keyword
+    ? st.entries.filter((entry) => String(entry.name).toLowerCase().includes(keyword))
+    : st.entries.slice();
+  const sortKey = st.sortKey;
+  rows.sort((left, right) => {
+    if (Boolean(left.is_dir) !== Boolean(right.is_dir)) return left.is_dir ? -1 : 1;
+    let order = 0;
+    if (sortKey === 'size') {
+      order = Number(left.size || 0) - Number(right.size || 0);
+    } else if (sortKey === 'time') {
+      order = Number(left.modified || 0) - Number(right.modified || 0);
+    }
+    if (!order) {
+      order = String(left.name).localeCompare(String(right.name), 'zh-Hans-CN', {
+        numeric: true,
+        sensitivity: 'base',
+      });
+    }
+    return st.sortDesc ? -order : order;
+  });
+
+  browserRowsCache = {
+    source: st.entries,
+    keyword,
+    sortKey: st.sortKey,
+    sortDesc: st.sortDesc,
+    rows,
+  };
+  return rows;
+}
+
+function browserSpacerRow(height) {
+  const row = element('tr', 'browser-spacer');
+  row.setAttribute('aria-hidden', 'true');
+  const cell = element('td', 'browser-spacer-cell');
+  cell.colSpan = 3;
+  cell.style.height = `${Math.max(0, Math.round(height))}px`;
+  row.appendChild(cell);
+  return row;
+}
+
+function renderBrowserWindow(view, rows) {
+  const st = browserState;
+  const rowHeight = browserRowHeight();
+  const viewport = view.scroller.clientHeight || 480;
+  const maxScroll = Math.max(0, rows.length * rowHeight - viewport);
+  let scrollTop = Math.max(0, st.scrollTop);
+  if (scrollTop > maxScroll) {
+    scrollTop = maxScroll;
+    st.scrollTop = maxScroll;
+  }
+  const first = Math.max(0, Math.floor(scrollTop / rowHeight) - BROWSER_OVERSCAN);
+  const visible = Math.ceil(viewport / rowHeight) + BROWSER_OVERSCAN * 2;
+  const last = Math.min(rows.length, first + visible);
+
+  const fragment = document.createDocumentFragment();
+  if (first > 0) fragment.appendChild(browserSpacerRow(first * rowHeight));
+  for (let index = first; index < last; index += 1) {
+    fragment.appendChild(browserRow(rows[index]));
+  }
+  if (last < rows.length) fragment.appendChild(browserSpacerRow((rows.length - last) * rowHeight));
+
+  view.tbody.replaceChildren(fragment);
+  view.windowRows = rows.length;
+  measureBrowserRowHeight(view);
+}
+
+function scheduleBrowserRender() {
+  if (browserRenderScheduled) return;
+  browserRenderScheduled = true;
+  window.requestAnimationFrame(() => {
+    browserRenderScheduled = false;
+    renderBrowserRows();
+  });
 }
 
 

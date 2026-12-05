@@ -9,4 +9,7 @@ enable: false                               # 是否启用面板；启用后可�
 listen: 127.0.0.1:8080                     # 监听地址，必须是 ip:port；监听非回环地址时必须设置密码，否则进程拒绝启动
 username: admin                            # HTTP Basic 认证用户名（设置密码时必填）
 password: ""                               # HTTP Basic 认证密码；留空表示不认证，此时只允许监听回环地址
+password_clear: false                      # 置为 true 并保存可清空上面的密码（等价关闭登录页，仅允许回环监听）；面板保存后自动复位
+trusted_proxies: []                        # 可信反向代理网段（CIDR 或单个 IP），例如 ["172.18.0.0/16"]；留空表示不信任任何转发头
+https: false                               # 面板是否经 HTTPS 对外提供；开启后 Cookie 带 Secure 与 __Host- 前缀，并下发 HSTS
 watch_file: true                           # 监听配置文件的外部改动并自动重载（2 秒轮询，同时监听 config.yaml 与 web.yaml）
