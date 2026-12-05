@@ -8,9 +8,6 @@ use chrono::{DateTime, Utc};
 
 use crate::alist2strm::Config;
 
-/// 一次 Alist2Strm 运行结束后的结构化总结。
-///
-/// 该结构可直接用于日志，也为后续通知接口保留稳定的数据入口。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RunSummary {
     pub task_id: String,
@@ -20,9 +17,7 @@ pub struct RunSummary {
     pub end_time: DateTime<Utc>,
     pub duration: Duration,
     pub scanned_dir_count: usize,
-    /// 因目录时间未变化而整棵跳过的目录数。
     pub skipped_dir_count: usize,
-    /// 扫描（列目录）失败的目录数。
     pub failed_dir_count: usize,
     pub discovered_file_count: usize,
     pub matched_file_count: usize,

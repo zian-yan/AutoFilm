@@ -16,8 +16,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let tz = args.app_timezone();
 
     let _logging_guard = logging::init(args.log_level(), &args.log_path, tz, args.colorful_log)?;
-    // 任务日志独立于按天文件（即使 --log 留空也要能用），与按天文件一样收在
-    // `logs/autofilm/` 下，和 MediaWarp 的 `logs/mediawarp/` 分开。
     let log_root = if args.log_path.is_empty() {
         std::path::PathBuf::from("logs")
     } else {
@@ -40,8 +38,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "启动参数解析完成"
     );
 
-    // 两份配置完全独立加载：任何一份缺失或为空都不算错误，按各自的内置默认值
-    // 继续启动，便于在初始化阶段先建目录、之后逐步补齐。
     let config = config::Config::load(&args.config_path)
         .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
     if config.is_empty() {
@@ -56,9 +52,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     info!(timezone = %tz, "使用应用时区");
 
-    // 校验问题分两级：
-    // - 输出目录被多个任务共用会让它们互删产物，旧配置也必须硬失败；
-    // - 其余问题（字体、Cron、数值范围等）保留告警，避免历史配置一升级就整体不可用。
     let issues = config.validate();
     let blocking: Vec<_> = issues.iter().filter(|issue| issue.blocking).collect();
     if !blocking.is_empty() {
@@ -81,7 +74,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         warn!(field = %issue.field, message = %issue.message, "面板配置校验问题");
     }
 
-    // 由热重载内核接管调度器：它同时负责首次注册、后续配置变更与退出清理。
     let (mut runtime, scheduled_count) = admin::Runtime::start(
         args.config_path.clone(),
         config,
@@ -94,8 +86,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     if scheduled_count == 0 {
         warn!("没有可调度的任务");
-        // 面板或 MediaWarp 托管都算「有事可做」：后者是常驻子进程，主进程
-        // 一旦退出它也会被一并带走，因此不能按空配置提前结束。
         if !runtime.web_enabled() && !runtime.mediawarp_enabled() {
             runtime.shutdown().await;
             warn!(
@@ -114,7 +104,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "AutoFilm 调度器启动完成"
     );
 
-    // 阻塞主任务，直到收到退出信号；调度器与配置热重载都在后台运行。
     shutdown_signal().await;
     info!("AutoFilm 收到退出信号，正在退出中...");
     runtime.shutdown().await;
@@ -122,11 +111,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-/// 等待退出信号。
-///
-/// 除了 Ctrl-C（SIGINT），Unix 下还要处理 SIGTERM：`docker stop` 发送的是
-/// SIGTERM，如果不捕获就会直接杀掉进程，导致日志缓冲丢失、正在写入的
-/// `.strm` 被截断。
 async fn shutdown_signal() {
     #[cfg(unix)]
     {

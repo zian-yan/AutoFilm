@@ -7,19 +7,10 @@ use std::{
 
 use serde_json::Value;
 
-/// 请求头最大长度，超过视为非法请求。
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-/// 请求体最大长度，配置 JSON 远小于该值。
 const MAX_BODY_BYTES: usize = 1024 * 1024;
-/// 整个请求（头部 + 主体）的读取总时限。
-///
-/// 单次 `read` 的超时挡不住慢速攻击：对端每 9 秒发 1 字节，就能把 16 KB 头部
-/// 拖上几十小时并长期占住连接名额。这里给整次读取一个硬预算，到点直接断开。
 const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 
-/// 一个已解析完成的 HTTP 请求。
-///
-/// 只保留管理面板需要的字段：方法、路径、头、定长请求体与来源地址。
 pub struct Request {
     pub method: String,
     pub path: String,
@@ -29,12 +20,10 @@ pub struct Request {
 }
 
 impl Request {
-    /// 读取指定请求头（大小写不敏感）。
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).map(String::as_str)
     }
 
-    /// 把请求体解析为 JSON。
     pub fn json_body(&self) -> Result<Value, String> {
         if self.body.is_empty() {
             return Err("请求体为空".to_string());
@@ -43,7 +32,6 @@ impl Request {
     }
 }
 
-/// 待写出的 HTTP 响应。
 pub struct Response {
     pub status: u16,
     pub content_type: String,
@@ -74,18 +62,15 @@ impl Response {
         Self::new(200, "text/html; charset=utf-8", body)
     }
 
-    /// 302 跳转；未登录访问页面时用来转到登录页。
     pub fn redirect(location: impl Into<String>) -> Self {
         Self::new(302, "text/plain; charset=utf-8", Vec::new()).with_header("Location", location)
     }
 
-    /// 追加一个响应头。
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self
     }
 
-    /// 写出完整响应；管理面板统一使用短连接。
     pub fn write_to(&self, stream: &mut TcpStream) -> io::Result<()> {
         let mut head = String::with_capacity(256);
         head.push_str("HTTP/1.1 ");
@@ -115,9 +100,6 @@ impl Response {
     }
 }
 
-/// 读取并解析一个 HTTP 请求。
-///
-/// 返回 `Ok(None)` 表示对端直接关闭或请求明显不合法，调用方静默断开即可。
 pub fn read_request(stream: &mut TcpStream, remote_addr: &str) -> io::Result<Option<Request>> {
     let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut buffer = Vec::with_capacity(1024);
@@ -159,7 +141,6 @@ pub fn read_request(stream: &mut TcpStream, remote_addr: &str) -> io::Result<Opt
         }
     }
 
-    // 管理面板不使用查询参数，这里直接裁掉，避免路由匹配时误判。
     let path = target
         .split(|character| character == '?' || character == '#')
         .next()
@@ -196,7 +177,6 @@ pub fn read_request(stream: &mut TcpStream, remote_addr: &str) -> io::Result<Opt
     }))
 }
 
-/// 在缓冲区中查找头部结束位置（`\r\n\r\n` 的起始下标）。
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }

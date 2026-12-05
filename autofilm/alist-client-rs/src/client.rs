@@ -1,4 +1,3 @@
-//! Async HTTP client core for AList APIs.
 
 pub mod admin;
 pub mod auth;
@@ -19,21 +18,17 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep_until};
 
-/// Stored authentication material used to refresh the current token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authentication {
-    /// Login with username and password when the current token is missing or expired.
     UsernamePassword {
         username: String,
         password: String,
         otp_code: Option<String>,
     },
-    /// Re-apply this token when the current token is missing or rejected.
     Token(String),
 }
 
 impl Authentication {
-    /// Create username/password authentication.
     pub fn username_password(
         username: impl Into<String>,
         password: impl Into<String>,
@@ -46,21 +41,14 @@ impl Authentication {
         }
     }
 
-    /// Create token authentication.
     pub fn token(token: impl Into<String>) -> Self {
         Self::Token(token.into())
     }
 }
 
-/// 建立连接的超时时间，避免站点不可达时长时间等待。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// 单次 API 请求的整体超时时间。
-///
-/// reqwest 默认不设超时：AList 挂起时调用方会永久等待，进而让定时任务堆积。
-/// 这里给出一个足够宽松但有限的上限。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Async AList API client.
 #[derive(Debug)]
 pub struct Client {
     base_url: Url,
@@ -68,7 +56,6 @@ pub struct Client {
     token: RwLock<Option<String>>,
     authentication: RwLock<Option<Authentication>>,
     api_request_rate_limit: Option<RequestRateLimit>,
-    /// 令牌刷新互斥锁：多个并发请求同时收到 401 时只登录一次。
     refresh_lock: Mutex<()>,
 }
 
@@ -107,10 +94,6 @@ impl RequestRateLimit {
 }
 
 impl Client {
-    /// Create a client from an AList site URL.
-    ///
-    /// The URL may include trailing slashes; request paths are always generated
-    /// under `/api` unless an absolute endpoint is explicitly used internally.
     pub fn new(base_url: impl AsRef<str>) -> Result<Self> {
         let trimmed = base_url.as_ref().trim_end_matches('/');
         let normalized = format!("{trimmed}/");
@@ -129,18 +112,12 @@ impl Client {
         })
     }
 
-    /// Return the minimum interval enforced between API requests.
-    ///
-    /// `None` means requests are sent without client-side rate limiting.
     pub fn api_request_interval(&self) -> Option<Duration> {
         self.api_request_rate_limit
             .as_ref()
             .map(|rate_limit| rate_limit.interval)
     }
 
-    /// Configure the minimum interval between API requests.
-    ///
-    /// `None` or `Duration::ZERO` disables client-side rate limiting.
     pub fn set_api_request_interval(&mut self, interval: impl Into<Option<Duration>>) {
         self.api_request_rate_limit = interval
             .into()
@@ -148,20 +125,15 @@ impl Client {
             .map(RequestRateLimit::new);
     }
 
-    /// Configure the minimum interval between API requests while building a client.
-    ///
-    /// `None` or `Duration::ZERO` disables client-side rate limiting.
     pub fn with_api_request_interval(mut self, interval: impl Into<Option<Duration>>) -> Self {
         self.set_api_request_interval(interval);
         self
     }
 
-    /// Return the current token, if any.
     pub(crate) fn token(&self) -> Option<String> {
         self.token.read().ok().and_then(|token| token.clone())
     }
 
-    /// Return the configured refresh authentication, if any.
     pub(crate) fn authentication(&self) -> Option<Authentication> {
         self.authentication
             .read()
@@ -169,7 +141,6 @@ impl Client {
             .and_then(|authentication| authentication.clone())
     }
 
-    /// Set authentication material used to refresh the current token.
     pub fn set_authentication(&mut self, authentication: Authentication) {
         if let Authentication::Token(token) = &authentication {
             self.replace_token(Some(token.clone()));
@@ -179,35 +150,26 @@ impl Client {
         }
     }
 
-    /// Clear refresh authentication without clearing the current token.
     pub fn clear_authentication(&mut self) {
         if let Ok(mut current) = self.authentication.write() {
             *current = None;
         }
     }
 
-    /// Set the authentication material used to refresh the current token.
     pub fn with_authentication(mut self, authentication: Authentication) -> Self {
         self.set_authentication(authentication);
         self
     }
 
-    /// Return the base site URL.
     pub fn base_url(&self) -> &Url {
         &self.base_url
     }
 
-    /// Build an API URL from a path such as `/fs/list`.
     pub fn api_url(&self, path: &str) -> Result<Url> {
         let path = path.trim_start_matches('/');
         Ok(self.base_url.join(&format!("api/{path}"))?)
     }
 
-    // 发送 API 请求的核心方法，处理认证、错误检查和响应解析
-    // - `method`: HTTP 方法（GET、POST 等）
-    // - `path`: API 路径（如 `/fs/list`）
-    // - `body`: 可选的请求体，必须可序列化为 JSON
-    // - `is_retry`: 内部标志，指示这是否是由于认证失败而进行的重试，以避免无限重试循环
     async fn request<B: Serialize + ?Sized, T: DeserializeOwned>(
         &self,
         method: Method,
@@ -220,7 +182,6 @@ impl Client {
 
         loop {
             let url = self.api_url(path)?;
-            // 记录本次请求使用的令牌，便于认证失败时判断是否需要真正重新登录。
             let token_before = self.token();
             let mut builder = self.http.request(method.clone(), url);
             builder = self.apply_auth(builder);
@@ -400,7 +361,6 @@ impl Client {
         if let Value::Object(params) = value {
             let mut pairs = url.query_pairs_mut();
             for (key, value) in params {
-                // 将简单标量转换成 query 参数，跳过缺省的空值。
                 match value {
                     Value::Null => {}
                     Value::String(value) => {
@@ -456,10 +416,6 @@ impl Client {
         }
     }
 
-    /// 在令牌确实过期时重新登录。
-    ///
-    /// 并发请求可能同时收到 401，这里用互斥锁串行化，并在拿到锁后重新检查
-    /// 令牌是否已被其它请求刷新，避免重复登录触发 AList 的登录限流。
     async fn refresh_token_if_stale(&self, stale_token: Option<&str>) -> Result<()> {
         let _guard = self.refresh_lock.lock().await;
         if self.token().as_deref() != stale_token {

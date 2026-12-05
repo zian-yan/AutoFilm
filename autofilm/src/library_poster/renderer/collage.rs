@@ -11,39 +11,22 @@ use super::{
 };
 use crate::library_poster::RenderConfig;
 
-// 以下比例取自 1920×1080 参考画布，运行时按实际分辨率等比缩放。
-/// 单张海报宽度占画布宽度的比例（420 / 1920）。
 const CARD_WIDTH_RATIO: f32 = 420.0 / 1920.0;
-/// 海报间距与海报宽度的比值（30 / 420）。
 const CARD_GAP_RATIO: f32 = 30.0 / 420.0;
-/// 圆角半径与海报宽度的比值（95.238 / 1000）。
 const CARD_RADIUS_RATIO: f32 = 95.238 / 1000.0;
-/// 九宫格中心在画布上的相对位置。
 const WALL_CENTER_X_RATIO: f32 = 1465.0 / 1920.0;
 const WALL_CENTER_Y_RATIO: f32 = 650.0 / 1080.0;
-/// 整面海报墙的倾斜角度（度）。
 const WALL_ANGLE_DEGREES: f32 = 15.0;
-/// 标题与副标题共用的左边距比例。
 const TITLE_LEFT_RATIO: f32 = 176.0 / 1920.0;
-/// 标题墨迹顶边在画布上的位置（1080p 下 356px）：文字块贴顶排布、副标题向下生长，
-/// 不再纵向居中，避免与左下角斜向铺开的海报重叠。
 const TITLE_TOP_RATIO: f32 = 0.33;
-/// 标题墨迹高度占画布高度的比例，字号在此基础上按可用宽度收缩。
 const TITLE_INK_RATIO: f32 = 0.175;
-/// 副标题基准墨迹高度占比。
 const SUBTITLE_INK_RATIO: f32 = 0.062;
-/// 标题块最大宽度占比；实际宽度还会被同高度处的海报墙左缘进一步收窄。
 const TITLE_MAX_WIDTH_RATIO: f32 = 0.34;
-/// 文字块与海报墙之间保留的横向间距（1080p 下 46px），用于避开投影外溢。
 const TITLE_WALL_GAP_RATIO: f32 = 46.0 / 1920.0;
-/// 副标题最多折行数，超出后改为缩字号。
 const SUBTITLE_MAX_LINES: usize = 2;
-/// 判定海报墙「已铺到此处」的 alpha 阈值，低于此值视为旋转留白。
 const WALL_ALPHA_THRESHOLD: u8 = 24;
-/// 首张素材作为视觉重心放在墙面中心，其余素材依次铺满。
 const SLOT_SOURCES: [usize; 9] = [1, 2, 3, 4, 0, 5, 6, 7, 8];
 
-/// 生成左侧标题、右侧九张圆角海报倾斜排列的海报墙风格。
 pub fn render(
     images: &[DynamicImage],
     title: &str,
@@ -68,7 +51,6 @@ pub fn render(
     tint(&mut canvas, Rgba([0, 0, 0, 255]), 0.34);
 
     let wall = build_wall(images, width_f, height_f);
-    // 先铺所有投影再压上海报，避免相邻海报的投影落在别的海报上。
     let shadow_blur = width_f * 0.0083;
     let shadow_offset = (width_f * 0.00625) as i64;
     for layer in &wall {
@@ -124,8 +106,6 @@ fn build_wall(images: &[DynamicImage], width_f: f32, height_f: f32) -> Vec<Poste
             let source = &images[SLOT_SOURCES[index] % images.len()];
             let mut card = cover(source, card_width, card_height);
             apply_rounded_corners(&mut card, radius);
-            // 必须用 no_crop 版本：rotate_about_center 会保持原尺寸并裁掉旋转后的四角，
-            // 卡片会变成多边形而不是长方形。
             let image = rotate_about_center_no_crop(
                 &card,
                 angle,
@@ -141,7 +121,6 @@ fn build_wall(images: &[DynamicImage], width_f: f32, height_f: f32) -> Vec<Poste
         .collect()
 }
 
-/// 计算倾斜后每张海报的中心坐标，顺序为「列优先」，第 5 张位于墙面正中。
 fn wall_centers(
     width_f: f32,
     height_f: f32,
@@ -207,11 +186,9 @@ fn draw_title_block(
     }
 }
 
-/// 已度量好的标题块：字号、行高与副标题分行结果，纵向数值均为像素。
 struct TitleLayout {
     title_size: f32,
     title_height: i32,
-    /// 文字原点（行框顶部）到字形墨迹顶边的距离。
     ink_offset: f32,
     block_gap: i32,
     subtitle_size: f32,
@@ -230,7 +207,6 @@ impl TitleLayout {
         height_f: f32,
         max_width: i32,
     ) -> Self {
-        // 按字形墨迹高度对齐参考模板，不受字体 em 差异影响。
         let title_size = fit_font_size(
             &fonts.title,
             title,
@@ -238,7 +214,6 @@ impl TitleLayout {
             max_width,
             0.0,
         );
-        // 副标题宽度跟随标题，避免宽字面字体把字幕拉得比标题还长。
         let title_width = spaced_text_width(&fonts.title, title_size, title, 0.0) as f32;
         let subtitle_limit = if title.is_empty() {
             max_width
@@ -301,19 +276,16 @@ impl TitleLayout {
         self.title_height + self.block_gap + self.subtitle_height()
     }
 
-    /// 让标题墨迹顶边落在 `ink_top` 上时，文字原点（行框顶部）应有的 y。
     fn block_top(&self, ink_top: f32) -> i32 {
         (ink_top - self.ink_offset).round() as i32
     }
 
-    /// 文字块占用的画布纵向区间，用于判断同高度处海报墙让出了多少横向空间。
     fn band(&self, ink_top: f32) -> (i64, i64) {
         let top = i64::from(self.block_top(ink_top));
         (top, top + i64::from(self.block_height()))
     }
 }
 
-/// 依海报墙实际左缘收敛标题块宽度，返回左边界与最终布局。
 fn resolve_title_layout(
     title: &str,
     subtitle: &str,
@@ -328,8 +300,6 @@ fn resolve_title_layout(
     let mut max_width = (width_f * TITLE_MAX_WIDTH_RATIO) as i32;
     let mut layout = TitleLayout::new(title, subtitle, fonts, width_f, height_f, max_width);
 
-    // 海报墙左缘是斜的、越往下越靠左：先按占满最大宽度估块高，再按该块高让出宽度重排。
-    // 只有两轮的原因是块高随字号单调收缩，第二轮已收敛，多轮不会进一步变宽。
     for _ in 0..2 {
         let (band_top, band_bottom) = layout.band(ink_top);
         let Some(edge) = wall_left_edge(wall, band_top, band_bottom) else {
@@ -345,7 +315,6 @@ fn resolve_title_layout(
     (left, layout)
 }
 
-/// 海报墙在画布纵向区间 `[top, bottom]` 内最靠左的不透明像素横坐标。
 fn wall_left_edge(wall: &[PosterLayer], top: i64, bottom: i64) -> Option<i64> {
     let mut edge: Option<i64> = None;
     for layer in wall {
@@ -372,7 +341,6 @@ fn wall_left_edge(wall: &[PosterLayer], top: i64, bottom: i64) -> Option<i64> {
     edge
 }
 
-/// 副标题优先折行（最多两行），仍放不下时再逐级缩字号。
 fn fit_subtitle(
     font: &FontArc,
     text: &str,
@@ -396,7 +364,6 @@ fn fit_subtitle(
     }
 }
 
-/// 以 100px 为基准测量字形墨迹高度，换算出目标墨迹高度对应的字号。
 fn ink_fitted_size(font: &FontArc, text: &str, target_height: f32) -> f32 {
     const PROBE: f32 = 100.0;
     let ink = ink_height(font, PROBE, text);
@@ -406,7 +373,6 @@ fn ink_fitted_size(font: &FontArc, text: &str, target_height: f32) -> f32 {
     PROBE * target_height / ink
 }
 
-/// 字形墨迹顶边相对绘制原点的偏移：imageproc 以「原点 + ascent」为基线出字。
 fn ink_top_offset(font: &FontArc, size: f32, text: &str) -> f32 {
     let scaled = font.as_scaled(PxScale::from(size));
     let ink_top = text
@@ -430,7 +396,6 @@ fn ink_height(font: &FontArc, size: f32, text: &str) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
-/// 标题超出可用宽度时逐步缩字号，避免与海报墙重叠。
 fn fit_font_size(font: &FontArc, text: &str, size: f32, max_width: i32, spacing_ratio: f32) -> f32 {
     if text.is_empty() {
         return size;
@@ -456,10 +421,8 @@ mod tests {
     fn wall_matches_reference_grid() {
         let centers = centers_at_1080p();
 
-        // 中心海报与参考模板的 (1465, 650) 一致。
         assert!((centers[4].0 - 1465.0).abs() < 0.5);
         assert!((centers[4].1 - 650.0).abs() < 0.5);
-        // 左上角海报落在画布外，形成斜向出血。
         assert!((centers[0].0 - 1201.15).abs() < 0.5);
         assert!((centers[0].1 + 103.98).abs() < 0.5);
     }
@@ -470,7 +433,6 @@ mod tests {
 
         assert!((centers[4].0 - 2930.0).abs() < 1.0);
         assert!((centers[4].1 - 1300.0).abs() < 1.0);
-        // 相邻海报中心间距随分辨率线性放大（列距 900、行距 1320，倾斜 15°）。
         assert!((centers[7].0 - centers[4].0 - 869.33).abs() < 1.0);
         assert!((centers[4].1 - centers[3].1 - 1275.02).abs() < 1.0);
     }
@@ -514,9 +476,7 @@ mod tests {
             Border::Constant(Rgba([0, 0, 0, 0])),
         );
 
-        // 输出应等于旋转外接框；被裁切成多边形时这里是 420×630。
         assert_eq!(rotated.dimensions(), (569, 718));
-        // 旋转不改变面积，被裁掉四角会少 13% 以上。
         let opaque = rotated.pixels().filter(|pixel| pixel[3] > 128).count() as i64;
         assert!((opaque - 420 * 630).abs() < 420 * 630 / 30);
     }
@@ -539,7 +499,6 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        // 海报墙左缘随分辨率等比左移，标题块必须在各档分辨率下都留出同比例间距。
         for (width, height) in [(1280.0, 720.0), (1920.0, 1080.0), (3840.0, 2160.0)] {
             for subtitle in ["", "JAPANESE · KOREAN · AMERICAN SERIES"] {
                 let wall = build_wall(&images, width, height);
@@ -573,7 +532,6 @@ mod tests {
 
                 assert!(title_right <= edge, "{width}×{height} 标题压到海报上");
                 assert!(subtitle_right <= edge, "{width}×{height} 副标题压到海报上");
-                // 文字块整体不能越出画布底部（副标题折行后块高变大）。
                 assert!(
                     i64::from(layout.block_height())
                         + i64::from(layout.block_top(height * TITLE_TOP_RATIO))
@@ -590,7 +548,6 @@ mod tests {
         let base = 60.0;
         let text = "JAPANESE · KOREAN · AMERICAN SERIES";
 
-        // 单行需要 2800px 以上，1600px 只能靠折行消化，字号不该被压小。
         let (size, lines) = fit_subtitle(&subtitle, text, base, 1600, 0.10);
 
         assert_eq!(size, base);
@@ -607,7 +564,6 @@ mod tests {
         let subtitle =
             ab_glyph::FontArc::try_from_slice(include_bytes!("../../../fonts/en.otf")).unwrap();
 
-        // 没有空格的副标题无法折行，只能缩字号；CJK 标题同理。
         let (size, lines) = fit_subtitle(&subtitle, "COLLECTION", 80.0, 300, 0.10);
 
         assert_eq!(lines.len(), 1);

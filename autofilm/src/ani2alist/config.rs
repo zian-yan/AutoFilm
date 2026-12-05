@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
-    // 任务 ID 用于日志输出和调度识别。
     #[serde(default)]
     pub id: String,
     #[serde(default)]

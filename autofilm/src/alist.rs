@@ -8,7 +8,6 @@ use crate::alist2strm::Result;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AlistConfig {
-    // AList 连接 ID，用于任务配置引用并复用客户端对象。
     pub id: String,
     pub base_url: String,
     #[serde(default)]
@@ -25,11 +24,6 @@ pub struct AlistConfig {
     pub wait_time: f64,
 }
 
-/// 根据配置构建 AList API 客户端。
-///
-/// 优先使用永久 token；未配置 token 时使用用户名、密码和可选 OTP 登录；
-/// 都未配置时创建无认证客户端。
-/// 同时会应用请求间隔配置，用于降低对 AList 服务器的压力。
 pub(crate) async fn build_client(config: &AlistConfig) -> Result<Client> {
     let request_interval =
         (config.wait_time > 0.0).then(|| Duration::from_secs_f64(config.wait_time));

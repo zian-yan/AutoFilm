@@ -1,11 +1,3 @@
-//! 任务级运行日志：按「模块:任务 ID」独立持久化，最多保留最新 1024 行。
-//!
-//! - 采集：[`TaskLogLayer`] 挂在全局 tracing subscriber 上，只把发生在
-//!   [`task_span`] 作用域内的事件写入对应任务的日志文件；全局日志仍走原来的
-//!   控制台 / 按天文件输出，互不干扰。
-//! - 存储：每个任务一个文件，以行为单位追加；超过 1024 行时删掉最早一行并
-//!   回写文件，因此内存与磁盘都始终只保留最近 1024 行。
-//! - 读取：[`TaskLogStore::read`] 首次访问时从磁盘恢复，服务重启后仍可查看。
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -29,16 +21,12 @@ use tracing_subscriber::{
     registry::LookupSpan,
 };
 
-/// 单个任务最多保留的日志行数。
 pub const MAX_LINES: usize = 1024;
-/// 孤儿任务日志文件的保留天数，与全局按天日志的清理策略（7 天）保持一致。
 const LOG_KEEP_DAYS: u64 = 7;
-/// tracing span 上携带任务键的字段名。
 const KEY_FIELD: &str = "task_log_key";
 
 static STORE: OnceLock<TaskLogStore> = OnceLock::new();
 
-/// 初始化全局任务日志存储；重复调用只有第一次生效。
 pub fn init(root: impl Into<PathBuf>, tz: Tz) -> io::Result<()> {
     let root = root.into();
     fs::create_dir_all(&root)?;
@@ -46,32 +34,24 @@ pub fn init(root: impl Into<PathBuf>, tz: Tz) -> io::Result<()> {
     Ok(())
 }
 
-/// 取得全局存储；未初始化（例如只跑单元测试）时返回 `None`。
 pub fn get() -> Option<&'static TaskLogStore> {
     STORE.get()
 }
 
-/// 热重载后清理陈旧缓存；未初始化时为空操作。
 pub fn prune(active_keys: &[String]) {
     if let Some(store) = get() {
         store.prune(active_keys);
     }
 }
 
-/// 创建带任务键的 span，任务执行体需要 `.instrument()` 到它上面。
-///
-/// 手动触发与 cron 触发共用同一个 [`crate::schedule::RunFn`]，因此只要把执行
-/// 体挂到这个 span 上，两类触发产生的日志都会归到同一个任务。
 pub fn task_span(key: &str) -> tracing::Span {
     tracing::info_span!("task_run", task_log_key = key)
 }
 
-/// 拼接「模块:任务 ID」，与调度闸门、面板接口使用同一个键。
 pub fn task_key(module: &str, id: &str) -> String {
     format!("{module}:{id}")
 }
 
-/* ---------------- 存储 ---------------- */
 
 pub struct TaskLogStore {
     root: PathBuf,
@@ -79,11 +59,6 @@ pub struct TaskLogStore {
     buffers: Mutex<HashMap<String, Buffer>>,
 }
 
-/// 单个任务的内存缓冲。
-///
-/// `disk_lines` 单独记录磁盘文件当前的行数：只有它越过「上限的两倍」时才整理
-/// 一次文件。若按「每写一行就重写整个文件」处理，一个任务写到几千条日志后会
-/// 退化成 O(n²) 的磁盘写入。
 struct Buffer {
     lines: VecDeque<String>,
     disk_lines: usize,
@@ -112,8 +87,6 @@ impl TaskLogStore {
         }
     }
 
-    /// 与面板其它日志一致，使用应用时区；样式与控制台 / 按天文件保持统一
-    /// （`11-07 12:21:02`）。
     fn timestamp(&self) -> String {
         Utc::now()
             .with_timezone(&self.tz)
@@ -125,7 +98,6 @@ impl TaskLogStore {
         root.join(format!("{}-{:016x}.log", safe_prefix(key), fnv1a64(key)))
     }
 
-    /// 从磁盘恢复；历史文件若曾超过上限，加载时立即裁到 1024 行。
     fn load_from_disk(root: &Path, key: &str) -> Buffer {
         let path = Self::path_for(root, key);
         let Ok(content) = fs::read_to_string(&path) else {
@@ -141,11 +113,6 @@ impl TaskLogStore {
         Buffer::from_lines(lines)
     }
 
-    /// 追加一行日志。
-    ///
-    /// 内存始终只保留最近 [`MAX_LINES`] 行；磁盘按水位整理——追加到
-    /// [`MAX_LINES`] 的两倍才整体重写一次，把写盘量从「每条日志一个文件大小」
-    /// 摊薄到「每千条一次」。
     pub fn append(&self, key: &str, line: &str) {
         let clean = sanitize_line(line);
         let path = Self::path_for(&self.root, key);
@@ -159,7 +126,6 @@ impl TaskLogStore {
         }
         buffer.lines.push_back(clean.clone());
 
-        // 这里刻意不用 tracing 宏：写盘失败时若再发事件，会在 Layer 里递归。
         match append_line(&path, &clean) {
             Ok(()) => buffer.disk_lines += 1,
             Err(err) => eprintln!("写入任务日志失败 ({}): {err}", path.display()),
@@ -173,12 +139,6 @@ impl TaskLogStore {
         }
     }
 
-    /// 按时间顺序返回该任务的全部日志行；任务从未运行过时返回空数组。
-    ///
-    /// 只读查询**绝不**为未知 key 创建缓存条目：`/api/task-log` 的 key 来自用户
-    /// 输入，若为每个查询过的 key 都插入一条（哪怕是空 VecDeque），HashMap 会
-    /// 随请求无限增长。未命中时在锁外查磁盘，只有确实存在日志文件的任务才进入
-    /// 缓存；不存在的文件直接返回空，既不建条目也不反复读盘。
     pub fn read(&self, key: &str) -> Vec<String> {
         let cached = {
             let buffers = self.buffers.lock().unwrap_or_else(|err| err.into_inner());
@@ -202,10 +162,6 @@ impl TaskLogStore {
         result
     }
 
-    /// 热重载后按当前配置的任务键清理内存缓存，并删除超过保留天数的孤儿日志。
-    ///
-    /// 磁盘文件是持久化权威，这里只清内存条目与「很久没更新」的文件：刚从配置
-    /// 里删掉的任务日志仍保留一段时间，需要时 `read()` 会从磁盘恢复。
     pub fn prune(&self, active_keys: &[String]) {
         {
             let mut buffers = self.buffers.lock().unwrap_or_else(|err| err.into_inner());
@@ -229,7 +185,6 @@ impl TaskLogStore {
                 continue;
             };
             if modified < cutoff && fs::remove_file(&path).is_err() {
-                // 刻意不用 tracing 宏：避免与日志采集链路相互触发。
                 eprintln!("清理过期任务日志失败 ({})", path.display());
             }
         }
@@ -249,13 +204,10 @@ fn write_lines(path: &Path, lines: &VecDeque<String>) -> io::Result<()> {
     Ok(())
 }
 
-/// 一条日志必须只占一行，避免多行消息破坏「按行裁剪」规则。
 fn sanitize_line(line: &str) -> String {
     line.replace('\r', " ").replace('\n', " ")
 }
 
-/// 任务 ID 可能含中文、冒号、斜杠；保留可读前缀，再用稳定哈希保证唯一且
-/// 不会出现路径分隔符，重启后仍能定位同一个文件。
 fn safe_prefix(key: &str) -> String {
     let mut out = String::new();
     for ch in key.chars() {
@@ -280,7 +232,6 @@ fn safe_prefix(key: &str) -> String {
     }
 }
 
-/// FNV-1a 64 位：确定性哈希，跨进程 / 跨重启结果一致。
 fn fnv1a64(text: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in text.as_bytes() {
@@ -290,7 +241,6 @@ fn fnv1a64(text: &str) -> u64 {
     hash
 }
 
-/* ---------------- tracing 采集 ---------------- */
 
 #[derive(Clone)]
 struct SpanKey(String);
@@ -329,7 +279,6 @@ impl Visit for EventVisitor {
     }
 }
 
-/// 只把带任务键的 span 内的事件写入对应任务日志；其它事件由原有 layer 处理。
 pub struct TaskLogLayer;
 
 impl<S> Layer<S> for TaskLogLayer
@@ -351,7 +300,6 @@ where
             return;
         };
 
-        // Scope 从最内层 span 向外迭代，取第一个带任务键的祖先。
         let mut key = None;
         for span in scope {
             let extensions = span.extensions();
@@ -366,7 +314,6 @@ where
         event.record(&mut visitor);
         let meta = event.metadata();
         let timestamp = store.timestamp();
-        // 与全局日志同款样式：`11-07 12:21:02 消息 字段=值`，非 INFO 才带级别标记。
         let mut line = timestamp;
         line.push(' ');
         if let Some(tag) = crate::logging::level_tag(meta.level()) {
@@ -413,7 +360,6 @@ mod tests {
         let key = "alist2strm:国产剧";
         for index in 0..12 {
             store.append(key, &line_text(index));
-            // 运行途中也能读到已追加的全部内容，顺序不乱。
             let visible = store.read(key);
             assert_eq!(visible.len(), index + 1);
             assert_eq!(visible[index], line_text(index));
@@ -427,7 +373,6 @@ mod tests {
         let root = temp_root("running");
         let store = TaskLogStore::new(root.clone(), chrono_tz::UTC);
         let key = "alist2strm:运行中任务";
-        // 任务执行期间持续追加，面板每次轮询都应看到按序增长的全部行。
         let mut snapshots = Vec::new();
         for index in 0..5 {
             store.append(key, &format!("运行中-{index}"));
@@ -458,7 +403,6 @@ mod tests {
             assert_eq!(*line, line_text(total - MAX_LINES + offset), "顺序必须连续");
         }
 
-        // 磁盘按水位整理：允许留出最多两倍的余量，避免每条日志都全量重写。
         let path = TaskLogStore::path_for(&root, key);
         let disk_lines = fs::read_to_string(path).unwrap().lines().count();
         assert!(
@@ -478,7 +422,6 @@ mod tests {
             store.append(key, &line_text(index));
         }
 
-        // 写盘量必须是「行数 / 1024」次整理，而不是每条日志重写一遍整个文件。
         let path = TaskLogStore::path_for(&root, key);
         let text = fs::read_to_string(&path).unwrap();
         let disk_lines = text.lines().count();
@@ -488,7 +431,6 @@ mod tests {
         );
         assert!(disk_lines <= MAX_LINES * 2);
 
-        // 内存与磁盘都保留最新的内容，顺序连续。
         let lines = store.read(key);
         assert_eq!(lines.len(), MAX_LINES);
         assert_eq!(lines[0], line_text(total - MAX_LINES));
@@ -507,7 +449,6 @@ mod tests {
                 store.append(key, &line_text(index));
             }
         }
-        // 模拟服务重启：内存缓冲全部丢失，只从磁盘恢复。
         let reopened = TaskLogStore::new(root.clone(), chrono_tz::UTC);
         let lines = reopened.read(key);
         assert_eq!(lines.len(), MAX_LINES);
@@ -546,7 +487,6 @@ mod tests {
     fn read_never_creates_entries_for_unknown_keys() {
         let root = temp_root("read-no-insert");
         let store = TaskLogStore::new(root.clone(), chrono_tz::UTC);
-        // 模拟 /api/task-log 收到大量各不相同的任务 ID。
         for index in 0..200 {
             assert!(
                 store
@@ -569,7 +509,6 @@ mod tests {
             store.append("alist2strm:保留", "line-1");
             store.append("alist2strm:已删除", "line-1");
         }
-        // 模拟重启：内存缓冲为空，只有磁盘上真有日志的 key 才会被重新缓存。
         let reopened = TaskLogStore::new(root.clone(), chrono_tz::UTC);
         assert_eq!(reopened.read("alist2strm:保留").len(), 1);
         assert_eq!(reopened.read("alist2strm:已删除").len(), 1);
@@ -582,7 +521,6 @@ mod tests {
             assert_eq!(buffers.len(), 1);
             assert!(buffers.contains_key("alist2strm:保留"));
         }
-        // 内存条目被淘汰，但磁盘历史不丢，下次读取仍能从磁盘恢复。
         assert_eq!(reopened.read("alist2strm:已删除"), vec!["line-1"]);
         fs::remove_dir_all(root).unwrap();
     }

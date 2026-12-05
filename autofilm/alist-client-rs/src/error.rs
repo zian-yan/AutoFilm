@@ -1,38 +1,24 @@
-//! Error types for AList API responses and client-side failures.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-/// AList logical status codes carried in the JSON response envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ApiStatusCode {
-    /// Successful response.
     Ok,
-    /// Archive password is wrong or archive metadata is not ready.
     Accepted,
-    /// Bad request or validation error.
     BadRequest,
-    /// Authentication required or token invalid.
     Unauthorized,
-    /// 2FA code required/invalid in login flow.
     TwoFactor,
-    /// Permission denied.
     Forbidden,
-    /// Resource not found.
     NotFound,
-    /// Method or operation not allowed.
     MethodNotAllowed,
-    /// Login throttled.
     TooManyRequests,
-    /// Server-side error.
     InternalServerError,
-    /// Any server code not known to this client version.
     Unknown(i32),
 }
 
 impl ApiStatusCode {
-    /// Convert a raw AList response code into a typed status.
     pub fn from_code(code: i32) -> Self {
         match code {
             0 | 200 => Self::Ok,
@@ -49,7 +35,6 @@ impl ApiStatusCode {
         }
     }
 
-    /// Return the numeric code used by AList.
     pub fn as_i32(self) -> i32 {
         match self {
             Self::Ok => 200,
@@ -66,7 +51,6 @@ impl ApiStatusCode {
         }
     }
 
-    /// Whether this code represents a successful API response.
     pub fn is_success(self) -> bool {
         matches!(self, Self::Ok)
     }
@@ -78,72 +62,39 @@ impl From<i32> for ApiStatusCode {
     }
 }
 
-/// Stable names for constant errors in `alist/internal/errs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InternalErrorKind {
-    /// `not implement`.
     NotImplement,
-    /// `not support`.
     NotSupport,
-    /// `access using relative path is not allowed`.
     RelativePath,
-    /// `can't move files between two storages, try to copy`.
     MoveBetweenTwoStorages,
-    /// `upload not supported`.
     UploadNotSupported,
-    /// `meta not found`.
     MetaNotFound,
-    /// `storage not found`.
     StorageNotFound,
-    /// `upload/download stream incomplete, possible network issue`.
     StreamIncomplete,
-    /// `StreamPeekFail`.
     StreamPeekFail,
-    /// `unknown archive format`.
     UnknownArchiveFormat,
-    /// `wrong archive password`.
     WrongArchivePassword,
-    /// `driver extraction not supported`.
     DriverExtractNotSupported,
-    /// `object not found`.
     ObjectNotFound,
-    /// `not a folder`.
     NotFolder,
-    /// `not a file`.
     NotFile,
-    /// `username is empty`.
     EmptyUsername,
-    /// `password is empty`.
     EmptyPassword,
-    /// `password is incorrect`.
     WrongPassword,
-    /// `cannot delete admin or guest`.
     DeleteAdminOrGuest,
-    /// `search not available`.
     SearchNotAvailable,
-    /// `build index is running, please try later`.
     BuildIndexIsRunning,
-    /// `permission denied`.
     PermissionDenied,
-    /// `invalid file name`.
     InvalidName,
-    /// `empty token`.
     EmptyToken,
-    /// `link is dir`.
     LinkIsDir,
-    /// `cannot modify admin role`.
     ErrChangeDefaultRole,
-    /// `too many active devices`.
     TooManyDevices,
-    /// `session inactive`.
     SessionInactive,
 }
 
 impl InternalErrorKind {
-    /// Classify an AList error message by matching the constant error text.
-    ///
-    /// AList responses do not include a symbolic error id, so this intentionally
-    /// matches exact substrings from `alist/internal/errs`.
     pub fn from_message(message: &str) -> Option<Self> {
         let normalized = message.to_ascii_lowercase();
         const MAPPINGS: &[(&str, InternalErrorKind)] = &[
@@ -216,55 +167,36 @@ impl InternalErrorKind {
     }
 }
 
-/// Result alias used by the client.
 pub type Result<T> = std::result::Result<T, ClientError>;
 
-/// All errors produced by this crate.
 #[derive(Debug, Error)]
 pub enum ClientError {
-    /// Failed to build or parse a URL.
     #[error("invalid url: {0}")]
     Url(#[from] url::ParseError),
-    /// HTTP transport error from reqwest.
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
-    /// JSON serialization or deserialization error with HTTP request context.
     #[error(
         "json error at {method} {path}: {source}; request_body={request_body:?}; response_body={response_body:?}"
     )]
     Json {
-        /// JSON parser/serializer error.
         source: serde_json::Error,
-        /// HTTP method.
         method: String,
-        /// API path.
         path: String,
-        /// Serialized request body or request metadata.
         request_body: Option<String>,
-        /// Raw response body when available.
         response_body: Option<String>,
     },
-    /// I/O error, typically from upload body construction.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    /// Non-success HTTP status before AList JSON decoding.
     #[error("http status {status}: {body}")]
     HttpStatus {
-        /// HTTP status code.
         status: reqwest::StatusCode,
-        /// Response body text.
         body: String,
     },
-    /// AList JSON envelope had a non-200 logical code.
     #[error("alist api error {code:?}: {message}")]
     Api {
-        /// Typed AList status code.
         code: ApiStatusCode,
-        /// Server message.
         message: String,
-        /// Best-effort classification from `alist/internal/errs`.
         kind: Option<InternalErrorKind>,
-        /// Raw `data` from the error envelope.
         data: Value,
     },
 }

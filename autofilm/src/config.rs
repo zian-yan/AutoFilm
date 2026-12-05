@@ -1,13 +1,3 @@
-//! 业务配置：`config.yaml`。
-//!
-//! 本模块只负责「业务数据」——AList 客户端、媒体服务器、同步 / 追番 / 海报任务。
-//! Web 管理面板自身的设置（监听地址、认证、文件监听开关）已拆分到
-//! [`crate::web_config`]，两者使用独立的文件、独立的存储与独立的版本号，
-//! 任何一个的读写都不会碰到另一个。
-//!
-//! 业务配置允许为空：文件不存在、内容为空、只有注释，都会被解析成
-//! [`Config::default`]（各分区均为空集合），程序照常启动，便于在初始化阶段
-//! 先准备目录、之后再通过管理面板或手工编辑逐步补齐。
 
 use std::{
     collections::HashSet,
@@ -38,10 +28,6 @@ pub enum Error {
     Write(#[source] std::io::Error),
 }
 
-/// 业务配置缺失时写入的骨架内容。
-///
-/// 只有注释，因此解析结果等价于空配置；既能保证配置文件在磁盘上存在
-/// （便于容器挂载与文件监听），又不会凭空生成一堆示例条目误导用户。
 const EMPTY_CONFIG_SKELETON: &str = "\
 # AutoFilm 业务配置（config.yaml）
 #
@@ -53,16 +39,10 @@ const EMPTY_CONFIG_SKELETON: &str = "\
 # 与本文件互不影响：保存面板设置不会重写本文件，反之亦然。
 ";
 
-/// 单条配置校验问题。
-///
-/// `field` 使用 `段落[下标].字段` 形式（例如 `alist2strm_tasks[0].source_dir`），
-/// 管理面板据此把错误定位到具体输入框。
 #[derive(Debug, Clone, Serialize)]
 pub struct ValidationIssue {
     pub field: String,
     pub message: String,
-    /// 是否阻断启动。面板保存一律拦截；这里只标记「带病启动会互删产物」的冲突。
-    /// 不序列化给前端：前端只需要 field / message 做字段定位。
     #[serde(skip_serializing)]
     pub blocking: bool,
 }
@@ -76,7 +56,6 @@ impl ValidationIssue {
         }
     }
 
-    /// 路径独占冲突：旧配置带着它启动会互相删除产物，必须硬失败。
     pub fn blocking(field: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             field: field.into(),
@@ -86,20 +65,12 @@ impl ValidationIssue {
     }
 }
 
-/// 导出 / 回传配置时替换敏感字段的占位符。
-///
-/// 面板拿到的是这个占位符，原样提交回来时由 [`Config::unmask`] 换回真实值：
-/// 既能让「复制备份」与接口响应不含明文密钥，又不会把用户没碰过的密码冲掉。
 pub const SECRET_MASK: &str = "__autofilm_masked__";
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Config {
-    // Rust 版统一使用 snake_case 根字段；旧 Python 平铺配置不再兼容。
     #[serde(default)]
     pub alist: Vec<alist::AlistConfig>,
-    /// Alist2Strm 全局设置：并发、伴生文件下载、同步删除策略。
-    ///
-    /// 这些选项对所有同步任务共用一份，任务里不再重复配置。
     #[serde(default)]
     pub alist2strm: alist2strm::GlobalConfig,
     #[serde(default)]
@@ -110,17 +81,11 @@ pub struct Config {
     pub media_servers: Vec<media_server::Config>,
     #[serde(default)]
     pub library_poster_tasks: Vec<library_poster::Config>,
-    /// MediaWarp 反向代理的面板配置。
-    ///
-    /// 这是生成 `config/mediawarp.yaml` 的唯一数据源；保存本文件时由热重载内核
-    /// 渲染成 MediaWarp 原生配置并自动重启代理进程（详见 `mediawarp` 模块）。
     #[serde(default)]
     pub mediawarp: mediawarp::MediaWarpConfig,
 }
 
 impl Config {
-    /// 返回脱敏副本：AList 密码 / OTP / 令牌与媒体服务器 API Key 全部替换为
-    /// [`SECRET_MASK`]，用于面板回传与「复制备份」导出。
     pub fn masked(&self) -> Self {
         let mut masked = self.clone();
         for item in &mut masked.alist {
@@ -136,10 +101,6 @@ impl Config {
         masked
     }
 
-    /// 把提交里仍是占位符的敏感字段还原成当前生效值。
-    ///
-    /// 按 `id` 匹配（而不是下标），这样在面板里插删条目也不会把密码串到别的
-    /// AList 上；找不到同 id 的历史配置时保持原样，交给校验阶段报错。
     pub fn unmask(&mut self, current: &Self) {
         for item in &mut self.alist {
             let Some(old) = current.alist.iter().find(|old| old.id == item.id) else {
@@ -158,11 +119,6 @@ impl Config {
         }
     }
 
-    /// 读取业务配置。
-    ///
-    /// 文件缺失不算错误：会按空配置启动，并尽力补一份仅含注释的骨架文件。
-    /// 只有「文件存在但读不出来」或「内容不是合法 YAML」才会返回错误——
-    /// 后者通常是用户改坏了配置，静默忽略会让问题更难发现。
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let content = match fs::read_to_string(path) {
@@ -183,10 +139,6 @@ impl Config {
         Self::from_yaml(&content)
     }
 
-    /// 从 YAML 文本解析业务配置。
-    ///
-    /// 空文档、只有注释、显式 `null` 都会得到空配置（各分区为空集合），
-    /// 不会因为缺少分区而报错。
     pub fn from_yaml(text: &str) -> Result<Self> {
         if is_blank_yaml(text) {
             return Ok(Self::default());
@@ -199,10 +151,7 @@ impl Config {
         Ok(parsed.unwrap_or_default())
     }
 
-    /// 是否为空配置（所有业务分区都没有条目）。
     pub fn is_empty(&self) -> bool {
-        // 启用 MediaWarp 托管时即使没有任何调度任务也不能算「空配置」：
-        // 入口会据此在没有 Web 面板时提前退出，那样会连带停掉代理子进程。
         self.alist.is_empty()
             && self.alist2strm_tasks.is_empty()
             && self.ani2alist_tasks.is_empty()
@@ -211,20 +160,10 @@ impl Config {
             && !self.mediawarp.enable
     }
 
-    /// 将配置原子写回磁盘，并保留一份 `.bak` 备份。
-    ///
-    /// 只会覆盖业务配置文件本身，不会触碰 `web.yaml`。先写同目录临时文件再
-    /// `rename`，避免面板保存过程中断电导致配置被截断；已存在的配置文件会被
-    /// 复制为 `<文件名>.bak`，便于回滚。配置中包含 AList 密码/令牌与媒体服务器
-    /// API Key，因此写入时会尽量限制为仅属主可读。
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         save_atomic(path.as_ref(), self).map_err(Error::Write)
     }
 
-    /// 校验配置的语义正确性，返回全部问题而不是遇到第一个就返回。
-    ///
-    /// 静态校验覆盖引用完整性、唯一性、数值范围与路径形态；Cron 表达式的语法
-    /// 错误会在真正构建调度器时二次校验。
     pub fn validate(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
 
@@ -240,20 +179,12 @@ impl Config {
     }
 }
 
-/// 判断一段 YAML 文本是否「空」：没有内容，或只有注释。
-///
-/// 这类文件在语义上等价于空配置。这里显式短路，而不是依赖 YAML 解析器把空文档
-/// 解析成 `null` 的行为，保证「留空也照常启动」不因解析器版本而变。
 pub(crate) fn is_blank_yaml(text: &str) -> bool {
     text.lines()
         .map(str::trim)
         .all(|line| line.is_empty() || line.starts_with('#'))
 }
 
-/// 提示旧版把 `web:` 写在业务配置里的用户迁移到 `web.yaml`。
-///
-/// 该分区会被直接忽略（业务结构体里没有 web 字段），如果不提示，用户会以为
-/// 修改生效了而实际没有。
 fn warn_legacy_web_section(value: &serde_yaml::Value) {
     let Some(map) = value.as_mapping() else {
         return;
@@ -266,10 +197,6 @@ fn warn_legacy_web_section(value: &serde_yaml::Value) {
     }
 }
 
-/// 提示旧版把并发 / 下载 / 同步 / 生成后缀写在单个任务里的用户迁移到全局配置。
-///
-/// 这些字段已经从任务结构体上移到根级 `alist2strm`，任务里的同名键会被 serde
-/// 直接忽略；不提示的话用户会以为改动生效了（实际用的是全局默认值）。
 fn warn_legacy_alist2strm_fields(value: &serde_yaml::Value) {
     let Some(tasks) = value
         .get("alist2strm_tasks")
@@ -295,17 +222,12 @@ fn warn_legacy_alist2strm_fields(value: &serde_yaml::Value) {
     }
 }
 
-/// 通用原子写盘：写临时文件 → 备份旧文件 → rename 覆盖 → 收紧权限。
 pub(crate) fn save_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     let yaml = serde_yaml::to_string(value)
         .map_err(|err| std::io::Error::other(format!("序列化配置失败: {err}")))?;
     save_atomic_bytes(path, yaml.as_bytes())
 }
 
-/// 原子写入一段已生成的字节内容。
-///
-/// 与 [`save_atomic`] 共用同一套「备份 → 临时文件 → rename」流程，供 MediaWarp
-/// 生成文件与失败回滚使用；生成文件同样包含媒体服务器 API Key，因此权限一致收紧。
 pub(crate) fn save_atomic_bytes(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path
         .parent()
@@ -317,19 +239,16 @@ pub(crate) fn save_atomic_bytes(path: &Path, contents: &[u8]) -> std::io::Result
     if path.exists() {
         let backup = backup_path(path);
         fs::copy(path, &backup)?;
-        // 备份同样包含明文密钥，权限一并收紧。
         restrict_permissions(&backup);
     }
 
     let temp = temp_path(path);
     write_private_file(&temp, contents)?;
     fs::rename(&temp, path)?;
-    // 覆盖旧文件时 rename 会沿用临时文件权限，这里再兜底收紧一次。
     restrict_permissions(path);
     Ok(())
 }
 
-/// 只有文件不存在时才写入骨架内容；已存在则什么都不做。
 pub(crate) fn write_skeleton(path: &Path, contents: &str) -> std::io::Result<()> {
     if path.exists() {
         return Ok(());
@@ -343,27 +262,22 @@ pub(crate) fn write_skeleton(path: &Path, contents: &str) -> std::io::Result<()>
     write_private_file(path, contents.as_bytes())
 }
 
-/// 返回配置文件的备份路径。
 pub fn backup_path(path: &Path) -> PathBuf {
     sibling_path(path, ".bak")
 }
 
-/// 非空的敏感字段替换为占位符；空值与 `None` 原样保留（表示本来就没配置）。
 fn mask_optional(value: &mut Option<String>) {
     if value.as_deref().is_some_and(|text| !text.is_empty()) {
         *value = Some(SECRET_MASK.to_string());
     }
 }
 
-/// 提交值是占位符时还原为旧值；真实输入（包括空字符串，代表用户主动清空）
-/// 一律保持用户提交的内容。
 fn restore_optional(value: &mut Option<String>, old: &Option<String>) {
     if value.as_deref() == Some(SECRET_MASK) {
         *value = old.clone();
     }
 }
 
-/// 返回写入配置时使用的临时文件路径。
 pub(crate) fn temp_path(path: &Path) -> PathBuf {
     sibling_path(path, ".tmp")
 }
@@ -374,10 +288,6 @@ fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// 写入敏感文件内容。
-///
-/// 配置与会话文件都含有等同于凭据的内容。Unix 下按 0600 创建，避免同机其他
-/// 用户直接读到明文；其他平台沿用默认行为。
 pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -399,7 +309,6 @@ pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Resul
     }
 }
 
-/// 尽力把已经存在的配置文件权限收紧到 0600。
 fn restrict_permissions(path: &Path) {
     #[cfg(unix)]
     {
@@ -419,7 +328,6 @@ fn restrict_permissions(path: &Path) {
     }
 }
 
-/// 判断字符串是否是可用的 http(s) 地址。
 fn is_http_url(value: &str) -> bool {
     reqwest::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
@@ -532,18 +440,12 @@ fn validate_media_servers(
     ids
 }
 
-/// 路径重叠关系：同一目录，或一个目录在另一个之内。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathOverlap {
     Same,
     Nested,
 }
 
-/// 把配置里的路径收敛成可比较的键。
-///
-/// 只做词法归一（统一分隔符、去掉 `.` / `..`、去尾斜杠），不访问文件系统：
-/// 校验发生在写盘之前，目标目录可能还不存在。也因此无法把相对路径解析为
-/// 绝对路径——`media/ani` 与 `/media/ani` 视为两个不同的目录。
 fn normalize_path_key(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     let absolute = text.starts_with('/');
@@ -563,7 +465,6 @@ fn normalize_path_key(path: &Path) -> String {
     } else {
         joined
     };
-    // Windows 文件系统大小写不敏感，不折叠会让 `D:\Media` 和 `d:/media` 绕过校验。
     if cfg!(windows) {
         key.to_lowercase()
     } else {
@@ -571,7 +472,6 @@ fn normalize_path_key(path: &Path) -> String {
     }
 }
 
-/// 判断两个（已归一化的）路径是否相同或有包含关系。
 fn path_overlap(left: &str, right: &str) -> Option<PathOverlap> {
     if left.is_empty() || right.is_empty() {
         return None;
@@ -591,11 +491,7 @@ fn validate_alist2strm(
     issues: &mut Vec<ValidationIssue>,
 ) {
     let mut ids = HashSet::new();
-    // 源路径按任务独占：存储浏览页要按当前路径反查唯一任务，父子嵌套会让映射
-    // 出现二义性（子目录该归属父任务还是子任务）。
     let mut sources: Vec<(String, usize, String)> = Vec::new();
-    // 输出目录按任务独占：清理是「目标目录整棵树 - 本轮扫到的集合」，两个任务
-    // 共用同一个目录（或一个目录套在另一个里面）会互删对方的产物。
     let mut targets: Vec<(String, usize, String)> = Vec::new();
 
     for (index, item) in items.iter().enumerate() {
@@ -679,7 +575,6 @@ fn validate_alist2strm(
     }
 }
 
-/// 校验 Alist2Strm 的全局设置（并发与同步删除阈值）。
 fn validate_alist2strm_global(
     global: &alist2strm::GlobalConfig,
     issues: &mut Vec<ValidationIssue>,
@@ -747,8 +642,6 @@ fn validate_ani2alist(
                 "挂载路径必须是 AList 上的绝对路径，以 `/` 开头",
             ));
         }
-        // 多个追番任务共用一个 UrlTree 挂载路径是设计内的用法（各任务按自己的
-        // key 往同一棵树 upsert），这里不做独占限制；只要求 cron 尽量错开。
         if item.source.source_url.trim().is_empty() {
             issues.push(ValidationIssue::new(
                 format!("{base}.source.source_url"),
@@ -870,7 +763,6 @@ fn check_task_id(
 
 fn validate_cron(base: &str, cron: Option<&str>, issues: &mut Vec<ValidationIssue>) {
     let Some(cron) = cron.map(str::trim).filter(|value| !value.is_empty()) else {
-        // 留空表示只手工触发，不参与调度。
         return;
     };
 
@@ -917,14 +809,12 @@ mod tests {
         };
 
         let masked = current.masked();
-        // 导出的副本里不能出现任何明文凭据。
         let yaml = serde_yaml::to_string(&masked).expect("masked config should serialize");
         for secret in ["p@ss", "123456", "sk-live-abc"] {
             assert!(!yaml.contains(secret), "掩码后不应残留 {secret}:\n{yaml}");
         }
         assert!(yaml.contains(SECRET_MASK));
 
-        // 原样提交回来（用户没动敏感字段）时必须还原成真实值。
         let mut submitted = masked.clone();
         submitted.unmask(&current);
         assert_eq!(submitted.alist[0].password.as_deref(), Some("p@ss"));
@@ -932,7 +822,6 @@ mod tests {
         assert_eq!(submitted.alist[0].otp_code.as_deref(), Some("123456"));
         assert_eq!(submitted.media_servers[0].api_key, "sk-live-abc");
 
-        // 用户主动改写（包括清空）时以其提交内容为准。
         let mut edited = masked.clone();
         edited.alist[0].password = Some("new".to_string());
         edited.alist[0].token = None;
@@ -971,7 +860,6 @@ mod tests {
         assert_eq!(config.alist[0].wait_time, 0.0);
         assert_eq!(config.alist2strm_tasks[0].alist, "我的Alist");
         assert_eq!(config.alist2strm_tasks[0].source_dir, "/ani");
-        // 并发 / 下载 / 同步已上移到全局设置，任务里不再有这些字段。
         assert_eq!(config.alist2strm.concurrency, 50);
         assert_eq!(
             config.alist2strm.strm_ext,
@@ -1014,8 +902,6 @@ mod tests {
 
     #[test]
     fn legacy_task_level_alist2strm_fields_are_ignored() {
-        // 旧配置把并发 / 下载 / 同步写在任务里：应能正常解析（不报错），
-        // 但取值来自全局段，任务级字段被忽略。
         let yaml = "\
 alist2strm_tasks:
   - id: 旧任务
@@ -1207,7 +1093,6 @@ library_poster_tasks:
         fs::remove_dir_all(config_path.parent().unwrap()).ok();
     }
 
-    /// 输出目录必须按任务独占：同一个目录、父子目录都要在保存与启动时挡住。
     #[test]
     fn rejects_duplicate_and_nested_alist2strm_targets() {
         let yaml = r#"
@@ -1260,7 +1145,6 @@ alist2strm_tasks:
         );
     }
 
-    /// 追番任务共用 UrlTree 挂载路径是示例配置里的正常用法，不能误判成冲突。
     #[test]
     fn shared_ani2alist_mount_is_allowed() {
         let yaml = r#"
@@ -1293,7 +1177,6 @@ ani2alist_tasks:
         );
     }
 
-    /// 源路径不允许重复或父子嵌套：存储浏览页靠它反查唯一任务。
     #[test]
     fn rejects_duplicate_and_nested_alist2strm_sources() {
         let yaml = r#"
@@ -1340,7 +1223,6 @@ alist2strm_tasks:
         );
     }
 
-    /// 路径归一与重叠判定的边界：分隔符、`.` / `..`、大小写、相似前缀。
     #[test]
     fn normalized_path_keys_and_overlaps() {
         assert_eq!(

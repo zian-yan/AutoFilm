@@ -1,19 +1,6 @@
-//! 运行中任务的配置保护。
-//!
-//! 任务一旦开始执行，其 runner 持有的是启动时的配置快照；允许同时改掉这条
-//! 任务的 YAML 会让「页面上看到的」与「实际在跑的」不一致，也容易在任务结束后
-//! 出现一次语义完全不同的执行。因此以 `模块:任务 ID` 为粒度做保护：
-//!
-//! - 面板提交：若改动了运行中任务的条目，整次保存拒绝，提示等任务停止；
-//! - 外部编辑 / 手工重载：把运行中任务的条目恢复成当前生效值，其余改动照常
-//!   应用，避免因为一处锁定让整份配置失效。
-//!
-//! 只锁任务条目本身，AList 客户端、媒体服务器与全局策略仍可随时修改——它们
-//! 不会影响已经持有快照的运行中任务，下一次触发才会用到新值。
 
 use serde_json::Value;
 
-/// 任务分区与对应模块名的映射。
 const TASK_SECTIONS: &[(&str, &str)] = &[
     ("alist2strm_tasks", crate::schedule::MODULE_ALIST2STRM),
     ("ani2alist_tasks", crate::schedule::MODULE_ANI2ALIST),
@@ -39,9 +26,6 @@ fn key(module: &str, id: &str) -> String {
     format!("{module}:{id}")
 }
 
-/// 找出「正在运行、但本次提交改到了」的任务键。
-///
-/// 条目内容变化、任务被删除、任务 ID 被改名（旧 ID 消失）都算改动。
 pub fn changed_locked(current: &Value, next: &Value, running: &[String]) -> Vec<String> {
     if running.is_empty() {
         return Vec::new();
@@ -70,10 +54,6 @@ pub fn changed_locked(current: &Value, next: &Value, running: &[String]) -> Vec<
     changed
 }
 
-/// 把运行中任务的条目恢复成当前生效值，返回被恢复的任务键。
-///
-/// 任务被删除或改名时，旧条目会按其在旧配置中的位置重新插回：用户新增的条目
-/// 仍然保留，因此「运行中任务不可删」不会连带丢掉本次其它改动。
 pub fn preserve_locked(current: &Value, next: &mut Value, running: &[String]) -> Vec<String> {
     if running.is_empty() {
         return Vec::new();

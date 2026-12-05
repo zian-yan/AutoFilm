@@ -6,7 +6,6 @@ use super::{
 };
 use crate::library_poster::RenderConfig;
 
-/// 生成以首张素材为全屏模糊背景、标题居中的极简风格。
 pub fn render(
     images: &[DynamicImage],
     title: &str,

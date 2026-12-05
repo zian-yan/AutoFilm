@@ -80,7 +80,6 @@ pub struct LibraryPoster {
 }
 
 impl LibraryPoster {
-    /// 初始化任务并提前验证字体，避免定时任务触发后才发现静态资源无效。
     pub fn new(config: Config, client: Arc<Client>) -> Result<Self> {
         if !config.upload && config.output_dir.is_none() {
             return Err(Error::MissingOutput);
@@ -97,7 +96,6 @@ impl LibraryPoster {
         })
     }
 
-    /// 依次处理任务中明确配置的媒体库，并隔离单个媒体库的失败。
     pub async fn run(&self) -> Result<Summary> {
         let user_id = self.client.resolve_user_id().await?;
         let libraries = self
@@ -193,8 +191,6 @@ impl LibraryPoster {
                 .await
             {
                 Ok(bytes) => {
-                    // 解码是纯 CPU 工作（4K 素材几十毫秒），放阻塞线程池执行，
-                    // 否则会占住 tokio worker，让面板与其它任务一起卡住。
                     match tokio::task::spawn_blocking(move || decode_image(&bytes)).await {
                         Ok(Ok(image)) => images.push(image),
                         Ok(Err(err)) => warn!(
@@ -231,8 +227,6 @@ impl LibraryPoster {
         } else {
             library_config.title.as_str()
         };
-        // 渲染（高斯模糊 + 拼贴）与 PNG 编码是整条链路里最重的 CPU 工作，
-        // 必须离开异步线程；否则在低核数机器上会冻结面板和定时任务。
         let title = title.to_string();
         let subtitle = library_config.subtitle.clone();
         let render_config = render_config.clone();
@@ -311,7 +305,6 @@ fn sort_name(sort: Sort) -> &'static str {
     }
 }
 
-/// 根据渲染风格选择素材类型，并对同一剧集或同一图片做去重。
 fn select_image_references(items: &[MediaItem], style: Style) -> Vec<ImageReference> {
     let mut references = Vec::new();
     let mut seen_content = HashSet::new();
@@ -401,16 +394,9 @@ fn encode_png(image: image::RgbaImage) -> Result<Vec<u8>> {
     Ok(output.into_inner())
 }
 
-/// 单张素材允许的最大边长。
 const MAX_IMAGE_SIDE: u32 = 8192;
-/// 解码期允许的最大内存分配，避免解压炸弹把进程撑爆。
 const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
 
-/// 解码远端图片，并限制解码尺寸与内存占用。
-///
-/// 媒体服务器返回的图片同样是外部输入：未设限时一张几 MB 的 PNG 可以解出
-/// 几 GB 像素数据。这里显式设置 `image::Limits`，超出限制的图片直接判为
-/// 解码失败并换下一张素材。
 fn decode_image(bytes: &[u8]) -> std::result::Result<DynamicImage, image::ImageError> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_SIDE);

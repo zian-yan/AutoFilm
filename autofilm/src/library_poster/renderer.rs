@@ -27,7 +27,6 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// 根据风格配置生成最终媒体库封面。
 pub fn render(
     images: &[DynamicImage],
     title: &str,

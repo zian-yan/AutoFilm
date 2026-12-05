@@ -9,7 +9,6 @@ use super::{
 };
 use crate::library_poster::RenderConfig;
 
-/// 生成斜线分隔背景与靠右主图的分割风格。
 pub fn render(
     images: &[DynamicImage],
     title: &str,
@@ -69,7 +68,6 @@ pub fn render(
     Ok(canvas)
 }
 
-/// 将素材缩放到画布高度，并以右侧展示区域为中心裁剪。
 fn align_image_right(source: &DynamicImage, width: u32, height: u32) -> RgbaImage {
     let target_width = (width as f32 * 0.68) as u32;
     let (source_width, source_height) = source.dimensions();
@@ -101,7 +99,6 @@ fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
     progress * progress * (3.0 - 2.0 * progress)
 }
 
-/// 在分割线右侧生成轻柔投影，避免形成生硬的黑色描边。
 fn edge_shadow(distance: f32, width: f32) -> f32 {
     if distance < -width || distance > width * 2.0 {
         return 0.0;

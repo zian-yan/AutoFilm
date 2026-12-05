@@ -1,93 +1,56 @@
-//! Data models for `/api/admin/storage/*`.
 
 use serde::{Deserialize, Serialize};
 
-/// Storage payload returned by admin storage endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Storage {
-    /// Storage id.
     pub id: u64,
-    /// Mount path.
     pub mount_path: String,
-    /// Sort order.
     pub order: i32,
-    /// Driver name.
     pub driver: String,
-    /// Cache expiration in seconds.
     pub cache_expiration: i32,
-    /// Storage status.
     pub status: String,
-    /// Driver-specific addition JSON encoded as a string.
     pub addition: String,
-    /// Remark name.
     pub remark: String,
-    /// Last modified timestamp as returned by AList.
     pub modified: String,
-    /// Whether this storage is disabled.
     pub disabled: bool,
-    /// Whether signing is enabled.
     #[serde(default)]
     pub enable_sign: bool,
-    /// Object ordering field.
     pub order_by: String,
-    /// Object ordering direction.
     pub order_direction: String,
-    /// Extract folder policy.
     pub extract_folder: String,
-    /// Whether web proxy is enabled.
     pub web_proxy: bool,
-    /// WebDAV policy.
     pub webdav_policy: String,
-    /// Download proxy URL.
     pub down_proxy_url: String,
 }
 
-/// Request body for `/api/admin/storage/create` and `/api/admin/storage/update`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageReq {
-    /// Storage id for updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
-    /// Mount path.
     pub mount_path: String,
-    /// Sort order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<i32>,
-    /// Driver name.
     pub driver: String,
-    /// Remark name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remark: Option<String>,
-    /// Cache expiration in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_expiration: Option<i32>,
-    /// Storage status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    /// Whether web proxy is enabled.
     pub web_proxy: bool,
-    /// WebDAV policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webdav_policy: Option<String>,
-    /// Download proxy URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub down_proxy_url: Option<String>,
-    /// Object ordering field.
     pub order_by: String,
-    /// Extract folder policy.
     pub extract_folder: String,
-    /// Object ordering direction.
     pub order_direction: String,
-    /// Driver-specific addition JSON encoded as a string.
     pub addition: String,
-    /// Whether signing is enabled.
     pub enable_sign: bool,
 }
 
-/// Response payload for storage create and update endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageCreateResp {
-    /// Created or updated storage id.
     pub id: u64,
 }
 

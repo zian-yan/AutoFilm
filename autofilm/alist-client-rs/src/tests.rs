@@ -258,16 +258,10 @@ async fn nullable_api_responses_decode_to_none() {
     assert_eq!(resp, None);
 }
 
-/// 找到子串首次出现的位置。
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
-/// 读完一个完整请求：请求头 + `Content-Length` 指定的正文。
-///
-/// 之前每个 mock 服务器只 `read` 一次就回包并关闭连接。请求体较大的用例里
-/// TCP 分片会让客户端在还没写完请求时就收到 FIN/RST，报
-/// `hyper::Error(IncompleteMessage)`，表现为测试偶发失败。
 async fn read_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 1024];

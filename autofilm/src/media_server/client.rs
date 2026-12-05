@@ -10,7 +10,6 @@ use super::{
     models::{ImageKind, Library, MediaItem, QueryResult, User},
 };
 
-/// 单张媒体图片允许的最大体积。
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -21,7 +20,6 @@ pub struct Client {
 }
 
 impl Client {
-    /// 创建媒体服务器客户端并统一处理基础 URL、超时和认证请求头。
     pub fn new(mut config: Config) -> Result<Self> {
         if config.kind == super::Kind::Jellyfin && !super::is_safe_api_key(&config.api_key) {
             return Err(Error::InvalidApiKey {
@@ -52,7 +50,6 @@ impl Client {
         self.config.kind
     }
 
-    /// 返回配置用户 ID；未配置时从服务器用户列表中选择首个用户。
     pub async fn resolve_user_id(&self) -> Result<String> {
         if let Some(user_id) = self
             .config
@@ -71,7 +68,6 @@ impl Client {
             .ok_or(Error::MissingUser)
     }
 
-    /// 获取 Jellyfin/Emby 媒体库列表。
     pub async fn libraries(&self) -> Result<Vec<Library>> {
         Ok(self
             .get_json::<QueryResult<Library>>("Library/MediaFolders", &[])
@@ -79,7 +75,6 @@ impl Client {
             .items)
     }
 
-    /// 获取指定媒体库下的候选媒体项目。
     pub async fn items(
         &self,
         user_id: &str,
@@ -119,9 +114,6 @@ impl Client {
             .items)
     }
 
-    /// 下载指定媒体项目的 Primary 或 Backdrop 图片。
-    ///
-    /// 图片体积设有上限，避免异常响应把内存吃满（解码侧另有尺寸限制）。
     pub async fn download_image(
         &self,
         item_id: &str,
@@ -160,7 +152,6 @@ impl Client {
         Ok(body)
     }
 
-    /// 使用媒体服务器要求的 Base64 请求体更新媒体库 Primary 图片。
     pub async fn upload_primary_image(&self, library_id: &str, encoded_png: &str) -> Result<()> {
         let path = format!("Items/{library_id}/Images/Primary");
         let response = self
@@ -196,15 +187,12 @@ impl Client {
             .map_err(|err| Error::InvalidUrl(err.to_string()))?;
         let mut builder = self.http.request(method, url);
         match self.config.kind {
-            // Jellyfin 12 起默认禁用 X-Emby-Token 与 ?api_key=，统一改用 MediaBrowser 方案；
-            // 该认证头在 10.8+ 同样有效，无需探测服务器版本。
             super::Kind::Jellyfin => {
                 builder = builder.header(
                     reqwest::header::AUTHORIZATION,
                     format!("MediaBrowser Token=\"{}\"", self.config.api_key),
                 );
             }
-            // Emby 只认 api_key 这个参数名，保留原有认证方式。
             super::Kind::Emby => {
                 builder = builder
                     .header("X-Emby-Token", &self.config.api_key)
@@ -352,7 +340,6 @@ mod tests {
             Err(Error::InvalidApiKey { .. })
         ));
 
-        // Emby 沿用请求头 + 查询参数，不受 MediaBrowser 语法限制。
         let mut server_config = config("http://localhost:8096");
         server_config.kind = Kind::Emby;
         server_config.api_key = "legacy key".to_string();

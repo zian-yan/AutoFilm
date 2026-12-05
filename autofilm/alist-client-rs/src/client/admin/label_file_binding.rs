@@ -1,4 +1,3 @@
-//! Client methods for `/api/admin/label_file_binding/*`.
 
 use super::super::Client;
 use crate::error::Result;
@@ -10,7 +9,6 @@ use crate::models::admin::label_file_binding::{
 use reqwest::Method;
 
 impl Client {
-    /// Bind labels to a file with `/api/admin/label_file_binding/create`.
     pub async fn admin_label_file_binding_create(
         &self,
         req: LabelFileBindingCreateReq,
@@ -24,7 +22,6 @@ impl Client {
         .await
     }
 
-    /// Get labels by file name with `/api/admin/label_file_binding/get`.
     pub async fn admin_label_file_binding_get(
         &self,
         file_name: impl Into<String>,
@@ -36,7 +33,6 @@ impl Client {
             .await
     }
 
-    /// Delete a file label binding with `/api/admin/label_file_binding/delete`.
     pub async fn admin_label_file_binding_delete(
         &self,
         req: LabelFileBindingDeleteReq,
@@ -50,7 +46,6 @@ impl Client {
         .await
     }
 
-    /// Get files by label with `/api/admin/label_file_binding/get_file_by_label`.
     pub async fn admin_label_file_binding_get_file_by_label(
         &self,
         label_id: impl Into<String>,
@@ -66,7 +61,6 @@ impl Client {
         .await
     }
 
-    /// Batch bind labels to files with `/api/admin/label_file_binding/create_batch`.
     pub async fn admin_label_file_binding_create_batch(
         &self,
         req: LabelFileBindingBatchReq,

@@ -1,10 +1,5 @@
 use serde_json::{Value, json};
 
-/// 返回管理面板使用的表单结构。
-///
-/// 字段的 `key` 使用点号路径，直接对应该条目在 JSON 中的嵌套位置（例如
-/// `download.concurrency`）；前端据此渲染输入框并回填修改，后端则用 serde
-/// 的结构体定义做最终校验，二者共用同一份字段命名。
 pub fn schema() -> Value {
     json!({
         "sections": [
@@ -15,7 +10,6 @@ pub fn schema() -> Value {
                 "item_label": "AList 客户端",
                 "addable": true,
                 "removable": true,
-                // 列表页的摘要列：前端按这些列渲染表格，编辑后才展开完整表单。
                 "table": {
                     "columns": [
                         { "key": "id", "label": "存储名" },
@@ -46,9 +40,6 @@ pub fn schema() -> Value {
                 }
             },
             {
-                // 只读的存储浏览页：数据来自 /api/storage/list，没有任何表单字段。
-                // virtual 标记让它不参与配置读写 —— 否则 normalizeBusiness 会给
-                // config.yaml 塞一个空的 browser: {}，既污染配置又毫无意义。
                 "key": "browser",
                 "title": "存储浏览",
                 "tab_label": "浏览",
@@ -96,17 +87,11 @@ pub fn schema() -> Value {
                 }
             },
             {
-                // 挂在 alist2strm_tasks 页面下（parent），不再单独占一个侧边栏入口：
-                // 两者是同一件事的「任务」与「公共策略」两面，前端用分栏切换。
-                // 注意数据源不同：本分区与任务列表都来自 config.yaml，保存走同一个接口，
-                // 因此合并到一页不涉及任何跨文件事务；web_section 的 detached 才是另一回事。
                 "key": "alist2strm",
                 "parent": "alist2strm_tasks",
                 "title": "同步全局设置",
                 "tab_label": "全局设置",
                 "subtitle": "所有 Alist2Strm 同步任务共用的生成后缀、并发、伴生文件下载与同步删除策略，改一处即对全部任务生效；属于业务配置，保存在 config.yaml",
-                // 卡片头标题：分栏已经写着「全局设置」，这里再重复一遍会浪费一行的信息量，
-                // 改用它实际承载的内容命名。
                 "item_label": "同步策略",
                 "single": true,
                 "addable": false,
@@ -135,7 +120,6 @@ pub fn schema() -> Value {
                 "item_label": "同步任务",
                 "addable": true,
                 "removable": true,
-                // 该分区支持「立即运行」，module 与后端任务执行入口的模块名一致。
                 "module": "alist2strm",
                 "next_run": true,
                 "table": {
@@ -270,9 +254,6 @@ pub fn schema() -> Value {
                 }
             },
             {
-                // MediaWarp：数据仍在 config.yaml（复用业务配置的保存与版本控制），
-                // 但页面由 app.js 按 widget 标记定制渲染——把 30 多个原生字段按
-                // groups 拆成模块分栏，避免一屏铺满输入框。
                 "key": "mediawarp",
                 "title": "MediaWarp",
                 "subtitle": "前置于 Emby / Jellyfin 的反向代理（HTTPStrm 302 直链）；本页配置保存后自动生成 config/mediawarp.yaml 并重启代理服务",
@@ -355,9 +336,6 @@ pub fn schema() -> Value {
                 ]
             }
         ],
-        // 面板配置单独下发：它保存在 web.yaml，与业务配置的版本号、保存接口
-        // 完全独立，前端用 detached 标记把它当成独立表单渲染与提交。
-        // 导航上用「面板自身」分组与业务分区隔开，避免被当成业务配置。
         "web_section": {
             "key": "web",
             "title": "Web 面板",
@@ -398,8 +376,6 @@ pub fn schema() -> Value {
 mod tests {
     use super::*;
 
-    /// 「生成后缀」属于全局设置：面板必须把它挂在 `alist2strm` 单例分区上，
-    /// 且任务表单里不能出现同名输入框（同一份配置两处入口必然打架）。
     #[test]
     fn generation_suffixes_live_in_global_settings() {
         let schema = schema();
@@ -430,10 +406,6 @@ mod tests {
         );
     }
 
-    /// 「存储浏览」是纯前端只读页：必须作为顶级导航项存在，且不参与配置读写。
-    ///
-    /// 一旦漏掉 `virtual`，前端 normalizeBusiness 会给 config.yaml 补一个空的
-    /// `browser: {}`，既污染配置又会在保存时推进版本号。
     #[test]
     fn storage_browser_section_is_readonly() {
         let schema = schema();

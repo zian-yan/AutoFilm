@@ -1,4 +1,3 @@
-//! Client methods for `/api/admin/*`.
 
 pub mod driver;
 pub mod label;

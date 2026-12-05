@@ -1,11 +1,5 @@
 'use strict';
 
-/**
- * AutoFilm 登录页脚本。
- *
- * 只做三件事：按面板保存的偏好初始化主题、提交凭据换会话 Cookie、把失败原因
- * 显示出来。会话 Cookie 由后端以 HttpOnly 下发，这里不接触 token。
- */
 
 const THEME_KEY = 'autofilm-theme';
 
@@ -78,7 +72,6 @@ async function submit(event) {
     });
 
     if (response.ok) {
-      // 会话 Cookie 已由后端写入，直接进入控制台。
       window.location.replace('/');
       return;
     }

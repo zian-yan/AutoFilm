@@ -14,18 +14,12 @@ use crate::{
     media_server,
 };
 
-/// 任务级并发闸门。
-///
-/// 定时任务的执行时长可能超过 cron 间隔（例如媒体库很大时一次同步要跑几十分）。
-/// 没有互斥时同一任务会被重复触发，两轮任务会同时读写同一批 `.strm` 与保护
-/// 状态文件，既可能互相覆盖也可能造成误删。
 #[derive(Debug, Default)]
 pub struct TaskRunGuard {
     running: Arc<AtomicBool>,
 }
 
 impl TaskRunGuard {
-    /// 尝试占用执行权；已有实例在运行时返回 `None`。
     pub fn try_acquire(&self) -> Option<TaskRunSlot> {
         self.running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -35,13 +29,11 @@ impl TaskRunGuard {
             })
     }
 
-    /// 当前是否有实例正在运行（面板据此展示「运行中」）。
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
 }
 
-/// 执行权凭据，离开作用域时自动释放。
 pub struct TaskRunSlot {
     running: Arc<AtomicBool>,
 }
@@ -52,24 +44,14 @@ impl Drop for TaskRunSlot {
     }
 }
 
-/// 全进程共享的任务闸门表。
-///
-/// 热重载会重建调度器；如果闸门只挂在单次调度器实例上，旧调度器里仍在运行的
-/// 任务会和新调度器的同类任务并发执行。这里按「模块:任务 ID」在进程内共享闸门，
-/// 让热重载前后的同一任务依然互斥。
 static RUN_GUARDS: OnceLock<Mutex<HashMap<String, Arc<TaskRunGuard>>>> = OnceLock::new();
 
-/// 取得（或创建）指定任务的共享闸门。
 pub fn shared_guard(key: &str) -> Arc<TaskRunGuard> {
     let registry = RUN_GUARDS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut registry = registry.lock().unwrap_or_else(|err| err.into_inner());
     registry.entry(key.to_string()).or_default().clone()
 }
 
-/// 热重载后淘汰陈旧闸门：只保留当前配置里的任务，以及仍在运行中的旧任务。
-///
-/// 运行中的 guard 绝不能删——旧调度器里那条任务还持有 Arc 引用，删掉表项会让
-/// 新调度器为同一个 key 新建一个 guard，前后两轮任务就不再互斥了。
 pub fn prune_guards(active_keys: &[String]) {
     let registry = RUN_GUARDS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut registry = registry.lock().unwrap_or_else(|err| err.into_inner());
@@ -77,7 +59,6 @@ pub fn prune_guards(active_keys: &[String]) {
         .retain(|key, guard| guard.is_running() || active_keys.iter().any(|active| active == key));
 }
 
-/// 列出当前正在运行的任务键（`模块:任务 ID`），供面板展示运行状态。
 pub fn running_keys() -> Vec<String> {
     let registry = RUN_GUARDS.get_or_init(|| Mutex::new(HashMap::new()));
     let registry = registry.lock().unwrap_or_else(|err| err.into_inner());
@@ -132,7 +113,6 @@ pub async fn create_alist_clients(
     alist_clients
 }
 
-/// 创建可复用的媒体服务器客户端，调用方直接获得不可变映射。
 pub fn create_media_server_clients(
     configs: &[media_server::Config],
 ) -> HashMap<String, Arc<media_server::Client>> {
@@ -186,7 +166,6 @@ mod tests {
         drop(slot);
         assert!(guard.try_acquire().is_some(), "任务结束后应重新获得执行权");
 
-        // 不同任务互不影响。
         let other = shared_guard("test:另一个任务");
         assert!(other.try_acquire().is_some());
     }
@@ -221,7 +200,6 @@ mod tests {
             assert!(!registry.contains_key(&stale_key), "陈旧条目应被淘汰");
             assert!(registry.contains_key(&running_key), "运行中的旧任务不能删");
         }
-        // 已取到手的 Arc 仍然有效，且和表里的引用是同一个闸门。
         assert!(active.try_acquire().is_some());
         drop(slot);
     }

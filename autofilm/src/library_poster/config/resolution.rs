@@ -60,9 +60,6 @@ impl<'de> Deserialize<'de> for Resolution {
 }
 
 impl Resolution {
-    /// 将配置分辨率转换为图像库使用的宽高。
-    ///
-    /// 自定义尺寸会拒绝零值，避免创建无效画布。
     pub fn dimensions(self) -> Result<(u32, u32), String> {
         match self {
             Self::P480 => Ok((854, 480)),

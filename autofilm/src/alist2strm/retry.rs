@@ -1,11 +1,3 @@
-//! 待重扫目录记录：本轮扫描 / 处理失败的目录，下次运行无条件重扫。
-//!
-//! 「目录时间检查」会让没变化的目录整棵跳过，但如果上一轮在某个目录里失败了
-//! （列目录失败、或目录里某个文件没生成成功），跳过就等于永久漏文件。因此这里
-//! 把失败目录持久化到目标目录下的状态文件，下次运行对它们（及其子树）强制扫描。
-//!
-//! 记录的生命周期是「以本轮结果为准」：任务结束时用本轮失败集合覆盖写盘，
-//! 本轮全部成功则直接删除状态文件，避免旧记录一直生效。
 
 use std::{
     collections::HashSet,
@@ -18,21 +10,14 @@ use tracing::warn;
 
 use crate::alist2strm::{errors::Result, protection::sanitize_state_id};
 
-/// 状态文件里最多记录的目录数量。
-///
-/// 这是本地有界缓存：异常场景（例如 AList 整站不可用）下宁可丢一部分记录、
-/// 下次多扫一遍，也不要让状态文件无上限膨胀。
 const MAX_ENTRIES: usize = 5_000;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct RetryState {
-    /// 记录写入时间（Unix 秒），仅用于排查。
     updated: String,
-    /// 远端目录路径；按字符串排序，保证文件内容稳定可 diff。
     dirs: Vec<String>,
 }
 
-/// 上次任务留下的失败目录集合。
 #[derive(Debug)]
 pub(super) struct RetryDirs {
     state_file: PathBuf,
@@ -40,10 +25,6 @@ pub(super) struct RetryDirs {
 }
 
 impl RetryDirs {
-    /// 读取上次任务留下的待重扫目录。
-    ///
-    /// 文件不存在属于正常情况（上次全部成功）；解析失败只告警并按空集合处理，
-    /// 不能因为一个坏状态文件阻止同步任务运行。
     pub(super) async fn load(target_dir: &Path, task_id: &str) -> Self {
         let state_file = state_file_path(target_dir, task_id);
         let dirs = match fs::read(&state_file).await {
@@ -66,7 +47,6 @@ impl RetryDirs {
         Self { state_file, dirs }
     }
 
-    /// 空集合：局部（子树）运行不需要读写待重扫记录，测试也用它构造上下文。
     pub(super) fn empty() -> Self {
         Self {
             state_file: PathBuf::new(),
@@ -74,15 +54,10 @@ impl RetryDirs {
         }
     }
 
-    /// 该目录（或整棵子树）是否需要无条件扫描。
     pub(super) fn contains(&self, dir: &str) -> bool {
         self.dirs.contains(dir)
     }
 
-    /// 该目录的子树里是否还有待重扫的目录。
-    ///
-    /// 用于避免「父目录被目录时间检查跳过 → 失败过的子目录根本没被发现」：
-    /// 只要子孙里有待重扫记录，父目录这一轮就必须老老实实列一遍。
     pub(super) fn has_pending_under(&self, dir: &str) -> bool {
         let prefix = format!("{}/", dir.trim_end_matches('/'));
         self.dirs.iter().any(|pending| pending.starts_with(&prefix))
@@ -96,10 +71,6 @@ impl RetryDirs {
         self.dirs.len()
     }
 
-    /// 用本轮失败集合覆盖记录。
-    ///
-    /// 集合为空表示本轮没有失败目录，直接删除状态文件，避免上一轮的记录继续
-    /// 影响后续运行。写入同样走「临时文件 + rename」，防止中断留下半截 JSON。
     pub(super) async fn replace(&self, failed: &HashSet<String>) -> Result<()> {
         if failed.is_empty() {
             match fs::remove_file(&self.state_file).await {
@@ -139,10 +110,6 @@ impl RetryDirs {
     }
 }
 
-/// 状态文件路径：放在目标目录下，文件名带任务 ID，多任务互不干扰。
-///
-/// 前缀 `.autofilm_` 与保护状态文件一致，`collect_local_files` 会把它当成程序
-/// 内部文件跳过，不会被同步清理误删。
 fn state_file_path(target_dir: &Path, task_id: &str) -> PathBuf {
     target_dir.join(format!(
         ".autofilm_retry_{}.json",
@@ -192,7 +159,6 @@ mod tests {
         assert!(reloaded.contains("/媒体库/电影/甲"));
         assert!(reloaded.contains("/媒体库/电影/乙"));
 
-        // 本轮全部成功：记录连同文件一起清除。
         reloaded.replace(&HashSet::new()).await.unwrap();
         let cleared = RetryDirs::load(&root, "电影").await;
         assert!(cleared.is_empty());
@@ -224,9 +190,7 @@ mod tests {
         assert!(retry.contains("/a/b/c"));
         assert!(retry.has_pending_under("/a"));
         assert!(retry.has_pending_under("/a/b"));
-        // 末尾斜杠不应影响判断。
         assert!(retry.has_pending_under("/a/b/"));
-        // 前缀必须按目录边界匹配：`/a/bc` 不是 `/a/b/c` 的祖先。
         assert!(!retry.has_pending_under("/a/bc"));
         assert!(!retry.has_pending_under("/x"));
     }
@@ -239,7 +203,6 @@ mod tests {
 
         let retry = RetryDirs::load(&root, "../../坏任务").await;
         assert!(retry.is_empty(), "坏状态文件不应阻塞任务");
-        // 文件名必须落在目标目录内，不能因任务 ID 里的斜杠逃出去。
         assert_eq!(path.parent(), Some(root.as_path()));
         std::fs::remove_dir_all(&root).ok();
     }

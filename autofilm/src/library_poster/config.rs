@@ -60,7 +60,6 @@ pub struct LibraryConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
-    // 任务 ID 用于调度和日志识别。
     #[serde(default)]
     pub id: String,
     #[serde(default)]

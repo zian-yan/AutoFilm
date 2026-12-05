@@ -1,11 +1,5 @@
-/// UrlTree 的最大嵌套深度。
-///
-/// 树内容来自远端 RSS / 目录接口，属于外部输入。解析、写入与序列化都是
-/// 递归实现，没有上限时一段恶意构造的深层数据就能把栈打爆，因此统一限制
-/// 深度。
 const MAX_DEPTH: usize = 64;
 
-/// 名称被清空后使用的占位值。
 const FALLBACK_NAME: &str = "unnamed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,11 +194,6 @@ fn stringify_nodes(nodes: &[Node], indent: usize) -> String {
     output
 }
 
-/// 清理名称中会破坏 UrlTree 文本格式的字符。
-///
-/// AList 的 UrlTree 用「名称:大小:时间:链接」的纯文本存储，名称里的冒号会
-/// 被当成字段分隔符，换行更会把一行拆成多条记录（等同于注入伪造条目）。
-/// 因此写入前统一替换掉这些字符。
 fn sanitize_name(name: &str) -> String {
     let sanitized = name
         .chars()
@@ -222,7 +211,6 @@ fn sanitize_name(name: &str) -> String {
     }
 }
 
-/// 清理链接中的换行，避免把一条文件记录拆成两行。
 fn sanitize_url(url: &str) -> String {
     url.chars()
         .filter(|character| !matches!(character, '\n' | '\r'))
@@ -291,7 +279,6 @@ mod tests {
         );
 
         let structure = tree.to_structure();
-        // 文件名里的换行与冒号被替换，因此仍然只有两行（目录 + 文件）。
         assert_eq!(structure.lines().count(), 2, "structure: {structure}");
         assert!(structure.contains("evil_fake.mp4_9_9_https"), "{structure}");
         assert!(!structure.contains("https://attacker/x"), "{structure}");
@@ -317,7 +304,6 @@ mod tests {
             },
         );
 
-        // 不崩溃即可：超出深度的部分被丢弃。
         let _ = tree.to_structure();
     }
 }

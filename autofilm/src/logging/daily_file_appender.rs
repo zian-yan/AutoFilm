@@ -7,10 +7,6 @@ use std::{
 use chrono::{Datelike, Days, NaiveDate, Utc};
 use chrono_tz::Tz;
 
-/// 日志文件保留天数，超期文件会在切换日志文件时清理。
-///
-/// 没有清理策略时长跑服务会被日志写满磁盘；7 天足够覆盖一次「上周同样的操作
-/// 是不是也报过这个错」的排查，同时把磁盘占用压在一个可预期的小范围内。
 const KEEP_DAYS: u64 = 7;
 
 pub(super) struct DailyFileAppender {
@@ -24,10 +20,6 @@ impl DailyFileAppender {
     pub(super) fn new(directory: PathBuf, timezone: Tz) -> io::Result<Self> {
         fs::create_dir_all(&directory)?;
         prune_old_logs(&directory, KEEP_DAYS, timezone);
-        // 旧版本把按天日志直接放在日志根目录（如 `logs/2026-11-01.log`）。升级后
-        // 这些文件不再被写入，也不在新子目录的清理范围内；启动时对上一级补一次
-        // 同样的清理，否则它们会永久留在磁盘上。只认 `YYYY-MM-DD.log`，天然不会
-        // 碰到 MediaWarp 的日期子目录（无 `.log` 后缀）或其它文件。
         if let Some(parent) = directory.parent() {
             prune_old_logs(parent, KEEP_DAYS, timezone);
         }
@@ -51,7 +43,6 @@ impl DailyFileAppender {
             let path = log_file_path(&self.directory, date);
             self.file = Some(OpenOptions::new().create(true).append(true).open(path)?);
             self.current_date = Some(date);
-            // 每天切换文件时顺手清理过期日志。
             prune_old_logs(&self.directory, KEEP_DAYS, self.timezone);
         }
 
@@ -83,10 +74,6 @@ fn log_file_path(directory: &Path, date: NaiveDate) -> PathBuf {
     ))
 }
 
-/// 删除超过保留天数的日志文件。
-///
-/// 只处理文件名形如 `YYYY-MM-DD.log` 的文件，其它文件一律不动。错误会被
-/// 静默忽略：这里运行在日志写入线程里，不能因为清理失败影响日志本身。
 fn prune_old_logs(directory: &Path, keep_days: u64, timezone: Tz) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
@@ -168,7 +155,6 @@ mod tests {
     #[test]
     fn keeps_files_exactly_on_the_retention_boundary() {
         let directory = temp_dir("boundary");
-        // 边界日（今天 - 7）仍然算「保留期内」，越界一天才删。
         let on_boundary = log_file_path(
             &directory,
             Utc::now().date_naive() - chrono::Duration::days(KEEP_DAYS as i64),

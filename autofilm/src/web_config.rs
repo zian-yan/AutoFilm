@@ -1,15 +1,3 @@
-//! Web 管理面板配置：`web.yaml`。
-//!
-//! 与业务配置（`config.yaml`）完全独立：独立文件、独立的存储与版本号、独立的
-//! 保存路径。面板保存业务配置不会重写本文件，反之亦然，因此不存在「谁覆盖谁」
-//! 的问题。
-//!
-//! 该配置属于服务级设置（监听地址、认证、是否监听文件改动），但与业务配置
-//! 一样全部实时生效：认证信息由请求链路动态读取，监听地址热重绑，开关即时
-//! 启停，保存后无需重启进程。
-//!
-//! 与业务配置一样，本文件允许为空：文件不存在或内容为空时使用内置默认值
-//! （不启用面板、监听 `127.0.0.1:8080`、无认证、启用文件监听）。
 
 use std::{fs, net::SocketAddr, path::Path};
 
@@ -18,7 +6,6 @@ use tracing::warn;
 
 use crate::config::{Result, ValidationIssue, save_atomic, write_skeleton};
 
-/// Web 配置缺失时写入的骨架内容，等价于 [`WebConfig::default`]。
 const DEFAULT_WEB_SKELETON: &str = "\
 # AutoFilm Web 管理面板配置（web.yaml）
 #
@@ -39,22 +26,16 @@ password: \"\"
 watch_file: true
 ";
 
-/// Web 管理面板配置。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WebConfig {
-    // 是否启用 Web 管理面板。
     #[serde(default)]
     pub enable: bool,
-    // 面板监听地址，必须是 ip:port 形式。
     #[serde(default = "default_web_listen")]
     pub listen: String,
-    // 登录页用户名。
     #[serde(default)]
     pub username: String,
-    // 登录页密码；留空表示不启用登录页（仅允许监听回环地址）。
     #[serde(default)]
     pub password: String,
-    // 是否监听配置文件的外部改动并自动热重载。
     #[serde(default = "default_watch_file")]
     pub watch_file: bool,
 }
@@ -72,10 +53,6 @@ impl Default for WebConfig {
 }
 
 impl WebConfig {
-    /// 读取面板配置。
-    ///
-    /// 文件缺失不算错误：按默认值（不启用面板）启动，并尽力补一份骨架文件。
-    /// 只有「文件存在但读不出来」或「内容不是合法 YAML」才返回错误。
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let content = match fs::read_to_string(path) {
@@ -96,7 +73,6 @@ impl WebConfig {
         Self::from_yaml(&content)
     }
 
-    /// 从 YAML 文本解析面板配置；空文档 / `null` / 只有注释都得到默认值。
     pub fn from_yaml(text: &str) -> Result<Self> {
         if crate::config::is_blank_yaml(text) {
             return Ok(Self::default());
@@ -107,16 +83,11 @@ impl WebConfig {
         Ok(parsed.unwrap_or_default())
     }
 
-    /// 原子写回 `web.yaml`，不会触碰业务配置文件。
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         save_atomic(path, self).map_err(crate::config::Error::Write)
     }
 
-    /// 校验面板配置的语义正确性。
-    ///
-    /// 未启用面板时不做任何校验——此时监听地址与密码都不会被使用，
-    /// 提前报错只会妨碍「先留空、以后再开面板」的初始化流程。
     pub fn validate(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
         if !self.enable {
@@ -125,7 +96,6 @@ impl WebConfig {
 
         match self.listen.parse::<SocketAddr>() {
             Ok(addr) => {
-                // 未设置密码时只允许监听回环地址，避免面板裸奔暴露到公网。
                 if self.password.is_empty() && !addr.ip().is_loopback() {
                     issues.push(ValidationIssue::new(
                         "web.password",
@@ -149,9 +119,6 @@ impl WebConfig {
         issues
     }
 
-    /// 列出本次改动中值得提示用户的「已实时生效」事项。
-    ///
-    /// 尤其是监听地址：切换成功后浏览器需要改用新地址才能继续访问面板。
     pub fn realtime_notes(&self, next: &WebConfig) -> Vec<String> {
         let mut notes = Vec::new();
         if self.enable != next.enable {
@@ -178,7 +145,6 @@ impl WebConfig {
         notes
     }
 
-    /// 返回脱敏后的副本，用于回传前端与导出 YAML。
     pub fn masked(&self) -> Self {
         let mut masked = self.clone();
         masked.password = String::new();

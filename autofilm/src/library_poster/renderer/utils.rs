@@ -9,7 +9,6 @@ use imageproc::drawing::draw_text_mut;
 
 use super::Fonts;
 
-/// 将素材按“填满画布并居中裁剪”的方式缩放。
 pub fn cover(image: &DynamicImage, width: u32, height: u32) -> RgbaImage {
     let (source_width, source_height) = image.dimensions();
     let (resized_width, resized_height) =
@@ -22,7 +21,6 @@ pub fn cover(image: &DynamicImage, width: u32, height: u32) -> RgbaImage {
     image::imageops::crop_imm(&resized, left, top, width, height).to_image()
 }
 
-/// 计算覆盖目标区域所需的缩放尺寸，把浮点转换集中在图像库边界。
 pub(super) fn cover_resize_dimensions(
     source_width: u32,
     source_height: u32,
@@ -41,7 +39,6 @@ pub(super) fn cover_resize_dimensions(
     )
 }
 
-/// 使用缩略图量化统计提取适合作为背景的主题色。
 pub fn dominant_color(image: &DynamicImage) -> Rgba<u8> {
     let thumbnail = image.thumbnail(96, 96).to_rgb8();
     let mut colors = HashMap::<[u8; 3], usize>::new();
@@ -94,7 +91,6 @@ pub fn tint(image: &mut RgbaImage, color: Rgba<u8>, strength: f32) {
     }
 }
 
-/// 在较小图像上执行高斯模糊，再恢复原尺寸以降低大分辨率渲染开销。
 pub fn optimized_blur(image: &RgbaImage, radius: f32) -> RgbaImage {
     if radius <= 0.0 {
         return image.clone();
@@ -146,7 +142,6 @@ pub fn apply_rounded_corners(image: &mut RgbaImage, radius: u32) {
     }
 }
 
-/// 生成与图片轮廓一致的柔化投影层，返回投影图与四周扩展的内边距。
 pub fn soft_shadow(image: &RgbaImage, blur_radius: f32, opacity: u8) -> (RgbaImage, i64) {
     let padding = blur_radius.ceil() as u32 * 3;
     let mut shadow = RgbaImage::from_pixel(
@@ -167,7 +162,6 @@ pub fn soft_shadow(image: &RgbaImage, blur_radius: f32, opacity: u8) -> (RgbaIma
     (optimized_blur(&shadow, blur_radius), i64::from(padding))
 }
 
-/// 将图片和柔化投影绘制到画布上。
 #[allow(clippy::too_many_arguments)]
 pub fn overlay_with_shadow(
     canvas: &mut RgbaImage,
@@ -341,7 +335,6 @@ fn draw_centered_text(
     draw_text_mut(canvas, color, x, y, scale, font, text);
 }
 
-/// 绘制左对齐文本，支持字间距，并附带与居中文本一致的柔和投影。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_left(
     canvas: &mut RgbaImage,
@@ -407,7 +400,6 @@ fn draw_text_spaced(
     }
 }
 
-/// 计算带字间距文本的可见宽度。
 pub fn spaced_text_width(font: &FontArc, size: f32, text: &str, letter_spacing: f32) -> i32 {
     let scaled = font.as_scaled(PxScale::from(size));
     let advance = text

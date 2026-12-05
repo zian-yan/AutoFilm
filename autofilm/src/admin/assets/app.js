@@ -1,31 +1,12 @@
 'use strict';
 
-/**
- * AutoFilm 管理控制台前端。
- *
- * 数据流仍是「读取整份配置 → 本地编辑 → 整份提交」：提交时携带 base_version 做
- * 乐观并发控制，后端校验通过后写盘并实时应用。字段结构全部来自 /api/state
- * 返回的 schema，前端不硬编码字段，避免与 Rust 结构体漂移。
- *
- * 配置分成两份互不影响的文档，两者都是保存即生效、无需重启：
- * - state.config / state.version：业务配置（config.yaml），热重载调度器；
- * - state.web / state.webVersion：面板配置（web.yaml），热切换监听与认证。
- *
- * 保存按钮放在编辑弹窗（列表分区）与单值卡片里：点保存立即落盘生效，不再有
- * 顶部「保存并应用 / 重新加载」。正在运行的任务会被锁定——只有那一行不能编辑
- * 或删除，其它分区与其它任务照常修改；任务停止后锁定自动解除。
- */
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const THEME_KEY = 'autofilm-theme';
 const POLL_INTERVAL = 3000;
-/** 日志弹层的刷新频率：500ms 轮询，兼顾准实时观感与本机请求开销。 */
 const TASK_LOG_POLL_INTERVAL = 500;
-/** 单次日志请求超时：避免请求挂住后在途标记永不释放。 */
 const TASK_LOG_TIMEOUT = 4000;
-/** MediaWarp 日志弹层的刷新频率：代理日志按请求增长，1 秒足够，再快只是白跑请求。 */
 const MEDIAWARP_LOG_POLL_INTERVAL = 1000;
-/** 目录浏览请求超时；后端 /api/browse 自身有 10s 上限，这里略放宽。 */
 const BROWSE_TIMEOUT = 12000;
 
 const state = {
@@ -36,28 +17,21 @@ const state = {
   web: null,
   webVersion: 0,
   runtime: {},
-  // 由 applyState 依据地址栏 hash 决定，空 hash 落到首个配置分区。
   active: '',
-  /** 当前页面内的分栏（子分区 key），空表示第一个分栏。 */
   tab: '',
   dirty: false,
   saving: false,
-  /** 顶部保存状态指示：saved / dirty / saving / error / invalid。 */
   saveState: 'saved',
   savedBusiness: '',
   savedWeb: '',
   theme: 'dark',
-  /** 打开弹窗时条目的快照：关闭弹窗即丢弃未保存的改动。 */
   editorSnapshot: null,
-  /** 当前打开的配置编辑弹窗键（最多一个），格式为 `分区#下标`。 */
   expanded: new Set(),
-  /** 刚点过「立即运行」、等后端确认的任务键，用于即时反馈。 */
   pending: new Set(),
   pollTimer: null,
   pollKick: null,
 };
 
-/* ---------------- 工具函数 ---------------- */
 
 const byId = (id) => document.getElementById(id);
 
@@ -96,7 +70,6 @@ function fieldPath(section, index, key) {
   return index >= 0 ? `${section.key}[${index}].${key}` : `${section.key}.${key}`;
 }
 
-/* ---------------- 图标（自绘线性 SVG，不使用 Jellyfin 图标） ---------------- */
 
 const ICON_PATHS = {
   play: ['M8.5 5.6v12.8L19 12z'],
@@ -120,8 +93,12 @@ const ICON_PATHS = {
   moon: ['M20 14.2A8.2 8.2 0 0 1 9.8 4a8.2 8.2 0 1 0 10.2 10.2z'],
   check: ['M5 12.5l4.5 4.5L19 7'],
   'chevron-up': ['M6 14.5l6-6 6 6'],
+  'chevron-down': ['M6 9.5l6 6 6-6'],
   chevron: ['M9 6l6 6-6 6'],
   folder: ['M3.5 6.5h6.2l2 2.5h8.8v10h-17z'],
+  home: ['M4 11.5 12 4.5l8 7', 'M6.5 10v9.5h11V10'],
+  search: ['M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z', 'M15.8 15.8 20 20'],
+  alert: ['M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z', 'M12 8v5', 'M12 16.3v.1'],
   'file-text': ['M7 3.5h7l4 4v13H7z', 'M14 3.5v4h4', 'M10 12h6', 'M10 15.5h6'],
   terminal: ['M4 5.5h16v13H4z', 'M7.5 10l2.5 2-2.5 2', 'M12.5 14h4'],
   close: ['M6 6l12 12', 'M18 6 6 18'],
@@ -158,7 +135,6 @@ function iconButton(className, iconName, title, onClick) {
   return node;
 }
 
-/* ---------------- 主题 ---------------- */
 
 function applyTheme(theme) {
   state.theme = theme === 'light' ? 'light' : 'dark';
@@ -173,13 +149,10 @@ function applyTheme(theme) {
   try {
     window.localStorage.setItem(THEME_KEY, state.theme);
   } catch (err) {
-    /* 隐私模式下不可写，忽略即可 */
   }
 }
 
 function loadTheme() {
-  // 允许用 ?theme=light / ?theme=dark 强制主题（便于嵌入或投屏），否则依次回落到
-  // 本地保存的选择与系统偏好。
   let forced = null;
   try {
     forced = new URLSearchParams(window.location.search).get('theme');
@@ -201,7 +174,6 @@ function loadTheme() {
     applyTheme(saved);
     return;
   }
-  // 没有手动选过时跟随系统：默认深色是 Jellyfin 的经典观感，浅色系统则跟随浅色。
   const light = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
   applyTheme(light ? 'light' : 'dark');
 }
@@ -210,7 +182,6 @@ function toggleTheme() {
   applyTheme(state.theme === 'dark' ? 'light' : 'dark');
 }
 
-/* ---------------- 登录 / 退出 ---------------- */
 
 async function logout() {
   stopPolling();
@@ -221,14 +192,11 @@ async function logout() {
       body: '{}',
     });
   } catch (err) {
-    /* 请求失败也照常跳转：会话状态以后端为准，登录页会再拦一次 */
   }
   window.location.replace('/login');
 }
 
-/* ---------------- 分区与数据源 ---------------- */
 
-// 业务分区 + 独立的面板分区。面板分区标记了 detached，数据来自 state.web。
 function allSections() {
   const sections = Array.isArray(state.schema.sections) ? state.schema.sections.slice() : [];
   if (state.schema.web_section) sections.push(state.schema.web_section);
@@ -239,12 +207,10 @@ function businessSections() {
   return allSections().filter((section) => !section.detached);
 }
 
-// 导航只展示顶层分区；带 parent 的分区并入宿主页面下方一起渲染。
 function topLevelSections() {
   return allSections().filter((section) => !section.parent);
 }
 
-// 单页要渲染的分区：宿主在前，归属它的子分区按 schema 顺序跟在后面。
 function pageSections(section) {
   if (!section) return [];
   return [section, ...allSections().filter((item) => item.parent === section.key)];
@@ -259,13 +225,10 @@ function sectionData(section) {
   return state.config ? state.config[section.key] : null;
 }
 
-/* ---------------- 规范化 ---------------- */
 
 function normalizeBusiness(config) {
   const next = config || {};
   for (const section of businessSections()) {
-    // 虚拟分区（如「存储浏览」）是纯前端页面：它的数据来自接口，不属于配置。
-    // 这里跳过，否则每轮保存都会往 config.yaml 塞一个空的 browser: {}。
     if (section.virtual) continue;
     const value = next[section.key];
     if (section.single) {
@@ -275,8 +238,6 @@ function normalizeBusiness(config) {
     }
   }
 
-  // ani2alist 的 update 是 serde 的 internally-tagged 枚举，
-  // 编辑期统一展开成 { mode, template, keyword } 三个字段。
   for (const task of next.ani2alist_tasks || []) {
     const update = task.update || {};
     task.update = {
@@ -290,7 +251,6 @@ function normalizeBusiness(config) {
 
 function normalizeWeb(web) {
   const next = web && typeof web === 'object' ? web : {};
-  // 面板配置只有一份，字段缺失时补成对应类型的空值，避免输入框渲染成 undefined。
   const section = state.schema && state.schema.web_section;
   for (const field of (section && section.fields) || []) {
     if (next[field.key] != null) continue;
@@ -326,7 +286,6 @@ function webPayload() {
   return out;
 }
 
-/* ---------------- 提示 ---------------- */
 
 function toast(kind, message) {
   const node = element('div', `toast toast-${kind}`, message);
@@ -353,13 +312,7 @@ function clearAlert() {
   alert.textContent = '';
 }
 
-/* ---------------- 接口 ---------------- */
 
-/**
- * 会话失效（401）时停止轮询并跳到登录页。
- *
- * 返回 true 表示已经处理，调用方不必再处理响应体。
- */
 function redirectIfUnauthorized(response) {
   if (response.status !== 401) return false;
   stopPolling();
@@ -399,7 +352,6 @@ async function requestSaveWeb(payload) {
   return { response, data };
 }
 
-/** MediaWarp：预览生成文件（只读）。 */
 async function requestMediaWarpPreview() {
   const response = await fetch('/api/mediawarp/preview', {
     headers: { Accept: 'application/json' },
@@ -444,11 +396,9 @@ async function requestRunAll(module) {
   return { response, data };
 }
 
-/** 只读取一个任务的日志；后端按「模块:任务 ID」隔离，按时间顺序返回。 */
 async function requestTaskLog(module, id, externalSignal) {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), TASK_LOG_TIMEOUT);
-  // 弹层关闭时外部 signal 会 abort，让在途请求立刻结束，而不是空等到超时。
   const onExternalAbort = () => controller.abort();
   if (externalSignal) {
     if (externalSignal.aborted) controller.abort();
@@ -471,11 +421,6 @@ async function requestTaskLog(module, id, externalSignal) {
   }
 }
 
-/**
- * 读取 MediaWarp 的落盘日志。`source` 为 `service` 或 `access`。
- *
- * 与任务日志一样带超时与外部 abort：弹窗关闭后立即掐断在途请求。
- */
 async function requestMediaWarpLog(source, externalSignal) {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), TASK_LOG_TIMEOUT);
@@ -501,7 +446,6 @@ async function requestMediaWarpLog(source, externalSignal) {
   }
 }
 
-/* ---------------- 状态装载 ---------------- */
 
 function applyState(data) {
   state.app = data.app || {};
@@ -517,12 +461,10 @@ function applyState(data) {
   state.active = activeFromHash();
   clearAlert();
   byId('app-version').textContent = state.app.version ? `v${state.app.version}` : '-';
-  // 未启用面板密码时没有登录态，退出按钮也就没有意义。
   byId('btn-logout').classList.toggle('is-hidden', !state.app.auth_enabled);
   renderNav();
   render();
   setSaveStatus('saved');
-  // 轮询常驻：任务开始/结束会实时改变配置锁定状态，不能只在运行时才轮询。
   startPolling();
 }
 
@@ -534,16 +476,12 @@ async function refresh() {
   }
 }
 
-/* ---------------- 渲染：导航与框架 ---------------- */
 
 function renderNav() {
   const nav = byId('nav');
   nav.textContent = '';
   let grouped = false;
   for (const section of topLevelSections()) {
-    // detached 分区是面板自身配置（web.yaml），在导航里单独分组，
-    // 与「同步全局设置」等业务分区一眼可分；两者仍是各自独立的页面，
-    // 不做任何合并，点击行为保持不变。
     if (section.detached && !grouped) {
       const group = element('div', 'nav-group');
       group.appendChild(element('span', 'nav-group-label', '面板自身'));
@@ -561,16 +499,13 @@ function navButton(key, label) {
   return node;
 }
 
-/** 无独立首页：hash 为空或非法时一律落到首个顶层配置分区。 */
 function defaultSectionKey() {
   const sections = topLevelSections();
   return sections.length ? sections[0].key : '';
 }
 
-/** 切换分区：同步到地址栏 hash，刷新或分享链接后仍停留在同一分区。 */
 function setActive(key) {
   state.active = key;
-  // 换页面时丢弃上一页的分栏选择，避免「全局设置」被带到别的页面
   state.tab = '';
   closeEditor(false);
   const hash = key === defaultSectionKey() ? '' : `#${encodeURIComponent(key)}`;
@@ -583,7 +518,6 @@ function setActive(key) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-/** 从地址栏 hash 还原当前分区；已并入的子分区回落到宿主页，非法值回到首个分区。 */
 function activeFromHash() {
   const key = decodeURIComponent((window.location.hash || '').replace(/^#/, '')).trim();
   if (!key) return defaultSectionKey();
@@ -600,27 +534,20 @@ function currentSection() {
 function updateChrome(active) {
   const section = currentSection();
   byId('section-title').textContent = section ? section.title : '';
-  // 标题是页面级的（如「Strm 任务」），副标题跟随当前分栏：切到「全局设置」时
-  // 应该说明全局设置管什么，而不是继续讲任务扫描。
   const subtitle = (active && active.subtitle) || (section && section.subtitle) || '';
   byId('section-subtitle').textContent = subtitle;
 }
 
-/* 引用胶囊的 6 档色相；与 CSS 里的 .chip-ref.tone-N 一一对应 */
 const REF_TONE_COUNT = 6;
-/** 实体名 → 色号。每次重绘清空，用来在「同屏不撞色」和「同名同色」之间取平衡。 */
 let refToneMap = new Map();
 
 function render() {
   if (!state.schema) return;
-  // 表格重建前清掉色号缓存：本轮只按「当前可见的实体」重新分配，避免上一页占用
-  // 的色号把这一页挤到偏色
+  closeBrowserPathMenu();
   refToneMap.clear();
   const content = byId('content');
   content.textContent = '';
 
-  // 宿主页可挂多个分区（目前是「任务 / 全局设置」）。这类分区是同一件事的两面，
-  // 堆成上下两张卡片会让后者看起来像另一组任务，因此用分栏切换。
   const sections = pageSections(currentSection());
   const active = sections.length > 1 ? resolveTab(sections) : null;
   if (active) {
@@ -647,15 +574,7 @@ function renderSection(container, section, heading) {
   }
 }
 
-/* ---------------- 渲染：分栏 ---------------- */
 
-/**
- * 一个页面挂多个分区时（任务 / 全局设置）用分栏切换，而不是上下堆两张卡片。
- *
- * 选中的分栏记在地址栏 hash 上（子分区 key），刷新或分享链接后仍停在原来的分栏；
- * hash 为空或指向父分区时落到第一个分栏。`state.tab` 只用于记住点击结果，
- * 真正的判定以 hash 优先，避免两者打架。
- */
 function resolveTab(sections) {
   const hashKey = decodeURIComponent((window.location.hash || '').replace(/^#/, '')).trim();
   return (
@@ -667,8 +586,6 @@ function resolveTab(sections) {
 
 function segmentedControl(sections, active) {
   const bar = element('div', 'segmented');
-  // 用「按钮组 + aria-pressed」而不是 tablist：后者要求配套的 tabpanel 与
-  // aria-controls，这里切换的是整块内容区，按按钮组标注更符合实际语义。
   bar.setAttribute('role', 'group');
   bar.setAttribute('aria-label', '页面分栏');
   for (const section of sections) {
@@ -690,11 +607,8 @@ function switchTab(key) {
   const sections = pageSections(currentSection());
   if (!sections.length || key === resolveTab(sections).key) return;
   state.tab = key;
-  // 分栏切换前先收起弹窗：任务编辑弹窗的内容属于「任务」分栏，留在屏幕上会与
-  // 刚切换过来的「全局设置」并置，语义冲突。
   closeEditor(false);
   clearAlert();
-  // 首个分栏就是页面本身，hash 留空；其余分栏用子分区 key 记址。
   const hash = sections[0].key === key ? '' : `#${encodeURIComponent(key)}`;
   if (window.location.hash !== hash) {
     window.history.replaceState(null, '', hash || window.location.pathname);
@@ -702,7 +616,6 @@ function switchTab(key) {
   render();
 }
 
-/* ---------------- 渲染：卡片 ---------------- */
 
 function cardHead(title, subtitle, actions) {
   const head = element('header', 'card-head');
@@ -714,7 +627,6 @@ function cardHead(title, subtitle, actions) {
   return head;
 }
 
-/* ---------------- 渲染：单一设置分区 ---------------- */
 
 function renderSingleSection(container, section, heading) {
   const wrapper = element('section', 'card');
@@ -734,7 +646,6 @@ function renderSingleSection(container, section, heading) {
   container.appendChild(wrapper);
 }
 
-/* ---------------- MediaWarp 专属页面 ---------------- */
 
 const MEDIAWARP_PHASES = {
   disabled: { label: '未托管', kind: 'neutral' },
@@ -752,17 +663,8 @@ const MEDIAWARP_MANAGEMENT_KEYS = [
   'stop_timeout_secs',
 ];
 let mediawarpModal = null;
-/** MediaWarp 配置当前展开的模块分栏；只用内存记住，重绘（保存后 / 轮询）不丢。 */
 let mwActiveGroup = 0;
 
-/**
- * 运行状态：只渲染一颗胶囊（顶配端口说明），挂在配置卡片的动作栏里。
- *
- * 原先这里还有一张「服务状态」卡片摊开 7 个格子，把 PID、健康检查、重启次数
- * 一次性铺满半个屏幕——那些值只在排障时才看，日常查配置反而被挤到折叠以下。
- * 卡片删掉后这些诊断值压缩进胶囊的 title，悬停即可看到，信息没丢、版面让给了表单。
- * 就地刷新而不是整页重绘，避免打断正在输入的表单。
- */
 function syncMediaWarpStatus() {
   const host = byId('mediawarp-phase');
   if (!host) return;
@@ -777,8 +679,6 @@ function syncMediaWarpStatus() {
       phase.label,
     ),
   );
-  // 未托管时胶囊本身已经说明状态，再补一句「托管未启用」是同义重复；
-  // 有端口才补端口——那才是胶囊里没有的信息。
   if (info.enabled) {
     host.appendChild(element('span', 'mw-status-caption', `监听端口 ${info.port || '—'}`));
   }
@@ -802,9 +702,7 @@ function syncMediaWarpStatus() {
   }
 }
 
-/* ---------------- 渲染：MediaWarp 模块分栏 ---------------- */
 
-/** 5 个模块的分栏条。标签取 schema 的 tab_label，留完整标题做无障碍名称。 */
 function mediaWarpTabs(groups) {
   const bar = element('div', 'segmented mw-tabs');
   bar.setAttribute('role', 'group');
@@ -825,10 +723,6 @@ function mediaWarpTabs(groups) {
   return bar;
 }
 
-/**
- * 切模块：只切面板的 hidden，不重建表单——正在编辑但未保存的输入值留在 DOM 里，
- * 切回来还在（重建会让用户白填一遍）。
- */
 function activateMediaWarpGroup(index) {
   mwActiveGroup = index;
   for (const panel of document.querySelectorAll('.mw-panel')) {
@@ -840,7 +734,6 @@ function activateMediaWarpGroup(index) {
   });
 }
 
-/** 校验失败时把出错字段所在的模块切出来，否则错误被 hidden 挡住，无从修改。 */
 function revealMediaWarpGroupFor(node) {
   const panel = node && node.closest ? node.closest('.mw-panel') : null;
   if (!panel || !panel.hidden) return;
@@ -849,9 +742,7 @@ function revealMediaWarpGroupFor(node) {
 
 function renderMediaWarpSection(container, section, heading) {
   const wrapper = element('section', 'card');
-  // mw-actions 是给窄屏用的：4 个按钮等分一行时标签会溢出按钮，改 2×2 排布
   const actions = element('div', 'card-actions mw-actions');
-  // 运行状态与「立即重启 / 保存并重启」是同一件事的两面，放在同一条动作栏里
   const phase = element('div', 'mw-phase');
   phase.id = 'mediawarp-phase';
   actions.appendChild(phase);
@@ -886,7 +777,6 @@ function renderMediaWarpSection(container, section, heading) {
     panel.dataset.group = String(index);
     panel.hidden = index !== mwActiveGroup;
     const block = element('div', 'mw-group');
-    // 模块名已在分栏上，这里只留一句说明当前模块管什么
     if (group.subtitle) block.appendChild(element('p', 'mw-group-sub', group.subtitle));
     const grid = element('div', 'editor-grid');
     for (const field of group.fields || []) {
@@ -971,19 +861,11 @@ function closeMediaWarpModal() {
   mediawarpModal = null;
 }
 
-/* ---------------- MediaWarp 运行日志 ---------------- */
 
 let mediawarpLogClose = null;
 
-/**
- * 服务 / 访问日志行：`【LEVEL】YYYY-MM-DD HH:MM:SS | 消息`。
- *
- * MediaWarp 落盘前已剥离终端颜色码，因此只需按固定的三段式切分；访问日志在时间
- * 后面还会多出 `IP"路径" |`，一并留在消息体里原样展示。
- */
 const MW_LOG_LINE_RE = /^【([A-Z]+)】\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*\|\s?([\s\S]*)$/;
 
-/** 需要一眼看见的级别才上色，INFO / DEBUG / TRACE 保持正文色。 */
 const MW_LOG_LEVEL_TONE = {
   WARNING: 'warn',
   WARN: 'warn',
@@ -998,7 +880,6 @@ const MEDIAWARP_LOG_SOURCES = [
   { value: 'access', label: '访问日志', hint: '逐条请求记录，量较大' },
 ];
 
-/** 关键词过滤：大小写不敏感的子串匹配；关键词为空（含只有空白）时返回全部。 */
 function filterLogLines(lines, keyword) {
   const needle = String(keyword == null ? '' : keyword)
     .trim()
@@ -1030,17 +911,6 @@ function closeMediaWarpLog() {
   dispose();
 }
 
-/**
- * MediaWarp 运行日志弹层。
- *
- * 交互与任务日志弹层一致（固定尺寸、贴底自动跟随、Esc / 点遮罩关闭、定时轮询），
- * 另加两件 MediaWarp 特有的事：
- * - 服务日志 / 访问日志分栏切换，两者量级差得很远，混在一起看不了；
- * - 关键词实时过滤，命中的行数会跟着刷新，清空输入即恢复全部。
- *
- * 日志本身来自 MediaWarp 自己按天写出的文件，面板只读不缓存，所以内容与
- * `tail -f` 完全一致。
- */
 function openMediaWarpLog() {
   closeMediaWarpLog();
   closeMediaWarpModal();
@@ -1064,8 +934,6 @@ function openMediaWarpLog() {
   head.appendChild(iconButton('', 'close', '关闭', () => closeMediaWarpLog()));
   modal.appendChild(head);
 
-  // 工具栏放在日志正文之外：轮询重绘日志区时不会重建输入框，输入焦点和光标位置
-  // 都不会丢，也不受日志区深色等宽样式的影响。
   const toolbar = element('div', 'log-toolbar');
   const tabs = element('div', 'segmented segmented-sm');
   tabs.setAttribute('role', 'group');
@@ -1130,7 +998,6 @@ function openMediaWarpLog() {
     (MEDIAWARP_LOG_SOURCES.find((item) => item.value === source) || {}).label || '该日志';
 
   function describePath() {
-    // 没读到文件时退回到目录：至少让用户知道面板在哪个位置找日志。
     const text = meta.path || meta.dir || '';
     pathLabel.textContent = text;
     pathLabel.title = text;
@@ -1153,7 +1020,6 @@ function openMediaWarpLog() {
   }
 
   function renderLines() {
-    // 用户往上翻看历史时不强行拽回底部。
     const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - LOG_BOTTOM_TOLERANCE;
     const filtered = filterLogLines(lines, keyword);
     body.textContent = '';
@@ -1186,8 +1052,6 @@ function openMediaWarpLog() {
   async function refresh() {
     if (disposed || inFlight) return;
     inFlight = true;
-    // 记下这次请求的来源：用户在这 1 秒内切到另一个分栏时，回来的旧结果必须丢弃，
-    // 否则「访问日志」的行会短暂显示在「服务日志」分栏下。
     const requested = source;
     try {
       const { response, data } = await requestMediaWarpLog(requested, logAbort.signal);
@@ -1207,7 +1071,6 @@ function openMediaWarpLog() {
         file_enabled: data.file_enabled !== false,
         limit: Number(data.limit) || 2000,
       };
-      // 行没有变化就不重绘：否则每轮轮询都重建一次 DOM，往上翻历史时会被拽回底部。
       if (changed) {
         renderLines();
       } else {
@@ -1268,7 +1131,6 @@ async function importMediaWarp() {
     }
     if (!state.config) return;
     const target = state.config.mediawarp || (state.config.mediawarp = {});
-    // 托管参数属于 AutoFilm，不能被外部文件覆盖；只导入 MediaWarp 原生字段。
     for (const [key, value] of Object.entries(data.config || {})) {
       if (!MEDIAWARP_MANAGEMENT_KEYS.includes(key)) target[key] = value;
     }
@@ -1280,14 +1142,7 @@ async function importMediaWarp() {
   }
 }
 
-/* ---------------- 渲染：存储浏览（只读） ---------------- */
 
-/**
- * 浏览页的状态：切到别的分区再回来时保留「看的是哪个存储、哪一层目录」。
- *
- * 只放内存，不写 localStorage —— 浏览位置属于临时上下文，刷新页面回到根目录
- * 反而是可预期的行为。
- */
 const browserState = {
   alist: '',
   path: '/',
@@ -1296,20 +1151,15 @@ const browserState = {
   keyword: '',
   sortDesc: false,
   loading: false,
-  /** 是否已经发过请求：避免每次 render 都重新拉一遍同一个目录。 */
   loaded: false,
   error: '',
-  /** 请求序号：切目录 / 切存储时用它丢弃已经过期的响应。 */
   seq: 0,
-  /** 「运行任务」是否处于触发 / 冷却中，防止连点。 */
   running: false,
   runSeq: 0,
 };
 
-/** 浏览页当前挂载的 DOM 引用；整页重绘时整体替换。 */
 let browserView = null;
 
-/** 存储下拉的选项：直接取配置里的 AList 客户端，未保存的改动也能看到。 */
 function browserStorages() {
   const items = Array.isArray(state.config && state.config.alist) ? state.config.alist : [];
   return items
@@ -1318,7 +1168,6 @@ function browserStorages() {
     .map((id) => ({ value: id, label: id }));
 }
 
-/** 当前目录是否位于给定源路径之内（按路径段比较，避免 `/a2` 误匹配 `/a`）。 */
 function browserPathUnder(path, root) {
   const parts = (value) =>
     String(value || '')
@@ -1331,12 +1180,6 @@ function browserPathUnder(path, root) {
   return base.every((part, index) => current[index] === part);
 }
 
-/**
- * 当前目录关联的任务：必须匹配当前存储，且路径等于或位于任务源路径之下。
- *
- * 配置已禁止任务的源路径重复或父子嵌套，因此正常情况只会命中一个；命中多个
- * 时不显示按钮，让服务端也不会收到有歧义的请求。
- */
 function browserMatchingTask() {
   const st = browserState;
   const tasks = Array.isArray(state.config && state.config.alist2strm_tasks)
@@ -1350,7 +1193,6 @@ function browserMatchingTask() {
   return matches.length === 1 ? matches[0] : null;
 }
 
-/** 字节数 → `1.2 GB`；目录不显示体积，调用方自己跳过。 */
 function formatBytes(bytes) {
   const value = Number(bytes);
   if (!Number.isFinite(value) || value <= 0) return '—';
@@ -1364,7 +1206,6 @@ function formatBytes(bytes) {
   return unit === 0 ? `${Math.round(size)} B` : `${size.toFixed(1)} ${units[unit]}`;
 }
 
-/** 远端秒级时间戳 → 本地时间 `2026/2/5 10:42:30`；零值（Go 的 0001-01-01）显示为 —。 */
 function formatRemoteTime(seconds) {
   const value = Number(seconds);
   if (!Number.isFinite(value) || value <= 0) return '—';
@@ -1374,7 +1215,6 @@ function formatRemoteTime(seconds) {
   return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-/** 同上的日期部分（窄屏用）：`2026/2/5`。 */
 function formatRemoteDate(seconds) {
   const value = Number(seconds);
   if (!Number.isFinite(value) || value <= 0) return '—';
@@ -1383,14 +1223,192 @@ function formatRemoteDate(seconds) {
   return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
 }
 
-/**
- * 存储浏览分区。
- *
- * 只做「看」：列目录、进子目录、回上级、按名称搜索与排序、复制路径。页面上没有任何
- * 写操作，因此不需要保存按钮，也不会让配置进入 dirty 状态。
- */
+function normalizeBrowserPath(value) {
+  const segments = String(value == null ? '' : value)
+    .split('/')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return segments.length ? `/${segments.join('/')}` : '/';
+}
+
+let browserPathMenu = null;
+
+function closeBrowserPathMenu(restoreFocus = false) {
+  const menu = browserPathMenu;
+  if (!menu) return;
+  browserPathMenu = null;
+  menu.node.remove();
+  window.removeEventListener('scroll', menu.reposition, true);
+  window.removeEventListener('resize', menu.reposition);
+  document.removeEventListener('pointerdown', menu.onPointerDown, true);
+  menu.toggle.setAttribute('aria-expanded', 'false');
+  menu.wrap.classList.remove('is-open');
+  if (restoreFocus) menu.input.focus();
+}
+
+function openBrowserPathMenu(pathBar) {
+  if (browserPathMenu) return browserPathMenu.items;
+  const { wrap, input, toggle } = pathBar;
+  const node = element('div', 'browser-path-menu');
+  node.setAttribute('role', 'menu');
+  node.setAttribute('aria-label', '路径层级');
+
+  const items = [];
+  const addNode = (label, target, depth, isCurrent, iconName) => {
+    const item = element('button', isCurrent ? 'browser-path-node is-current' : 'browser-path-node');
+    item.type = 'button';
+    item.setAttribute('role', 'menuitem');
+    item.style.setProperty('--depth', String(depth));
+    item.appendChild(icon(iconName));
+    item.appendChild(element('span', 'browser-path-node-text', label));
+    item.title = target;
+    item.addEventListener('click', () => {
+      closeBrowserPathMenu();
+      if (target !== (browserState.path || '/')) navigateBrowser(target);
+    });
+    node.appendChild(item);
+    items.push(item);
+  };
+
+  const segments = String(browserState.path || '/')
+    .split('/')
+    .filter(Boolean);
+  addNode('根目录', '/', 0, segments.length === 0, 'home');
+  let accumulated = '';
+  segments.forEach((segment, index) => {
+    accumulated += `/${segment}`;
+    addNode(segment, accumulated, index + 1, index === segments.length - 1, 'chevron');
+  });
+
+  const reposition = () => {
+    if (!browserPathMenu) return;
+    const rect = wrap.getBoundingClientRect();
+    const margin = 8;
+    const width = Math.min(Math.max(rect.width, 240), window.innerWidth - margin * 2);
+    const spaceBelow = window.innerHeight - rect.bottom - margin - 6;
+    const spaceAbove = rect.top - margin - 6;
+    node.style.width = `${Math.round(width)}px`;
+    node.style.maxHeight = `${Math.round(Math.max(120, Math.min(340, Math.max(spaceBelow, spaceAbove))))}px`;
+    const height = node.offsetHeight;
+    const above = height > spaceBelow && spaceAbove > spaceBelow;
+    const left = Math.min(Math.max(margin, rect.left), Math.max(margin, window.innerWidth - width - margin));
+    node.style.left = `${Math.round(left)}px`;
+    node.style.top = `${Math.round(above ? Math.max(margin, rect.top - 6 - height) : rect.bottom + 6)}px`;
+    node.classList.toggle('is-above', above);
+  };
+
+  const onPointerDown = (event) => {
+    if (node.contains(event.target) || wrap.contains(event.target)) return;
+    closeBrowserPathMenu();
+  };
+
+  node.addEventListener('keydown', (event) => {
+    const index = items.indexOf(document.activeElement);
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      items[Math.min(index + 1, items.length - 1)].focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (index <= 0) input.focus();
+      else items[index - 1].focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      items[0].focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      items[items.length - 1].focus();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeBrowserPathMenu(true);
+    } else if (event.key === 'Tab') {
+      closeBrowserPathMenu();
+    }
+  });
+
+  document.body.appendChild(node);
+  browserPathMenu = { node, items, wrap, input, toggle, reposition, onPointerDown };
+  window.addEventListener('scroll', reposition, true);
+  window.addEventListener('resize', reposition);
+  document.addEventListener('pointerdown', onPointerDown, true);
+  toggle.setAttribute('aria-expanded', 'true');
+  wrap.classList.add('is-open');
+  reposition();
+  return items;
+}
+
+function focusCurrentPathNode(items) {
+  const current = items.find((item) => item.classList.contains('is-current')) || items[0];
+  if (current) current.focus();
+}
+
+function createBrowserPathBar() {
+  const wrap = element('div', 'browser-path');
+  const field = element('div', 'browser-path-field');
+
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'browser-path-input';
+  input.spellcheck = false;
+  input.autocomplete = 'off';
+  input.setAttribute('aria-label', '当前路径');
+  input.title = '点击展开路径层级；也可以直接输入路径后回车跳转';
+  input.value = browserState.path || '/';
+
+  const toggle = iconButton('browser-path-toggle', 'chevron-down', '展开路径层级', () => {
+    if (browserPathMenu) {
+      closeBrowserPathMenu();
+      return;
+    }
+    focusCurrentPathNode(openBrowserPathMenu(pathBar));
+  });
+  toggle.setAttribute('aria-haspopup', 'menu');
+  toggle.setAttribute('aria-expanded', 'false');
+
+  input.addEventListener('click', () => openBrowserPathMenu(pathBar));
+  input.addEventListener('input', () => closeBrowserPathMenu());
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const target = normalizeBrowserPath(input.value);
+      closeBrowserPathMenu();
+      input.value = target;
+      if (target === (browserState.path || '/')) {
+        input.blur();
+        return;
+      }
+      navigateBrowser(target);
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (browserPathMenu) {
+        closeBrowserPathMenu();
+        return;
+      }
+      input.value = browserState.path || '/';
+      input.blur();
+      return;
+    }
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      focusCurrentPathNode(openBrowserPathMenu(pathBar));
+    }
+  });
+  input.addEventListener('blur', () => {
+    input.value = browserState.path || '/';
+  });
+
+  field.appendChild(input);
+  field.appendChild(toggle);
+  wrap.appendChild(field);
+
+  const pathBar = { wrap, input, toggle };
+  return pathBar;
+}
+
 function renderBrowserSection(container, section, heading) {
-  const wrapper = element('section', 'card');
+  closeBrowserPathMenu();
+  const wrapper = element('section', 'card browser-card');
   const body = element('div', 'card-body padded');
   const storages = browserStorages();
 
@@ -1403,7 +1421,6 @@ function renderBrowserSection(container, section, heading) {
     option.textContent = item.label;
     select.appendChild(option);
   }
-  // 记住上次看的是哪个存储；它被删掉时回到第一个并重置到根目录。
   if (!storages.some((item) => item.value === browserState.alist)) {
     browserState.alist = storages.length ? storages[0].value : '';
     browserState.path = '/';
@@ -1423,53 +1440,68 @@ function renderBrowserSection(container, section, heading) {
     loadBrowser(false);
   });
 
-  // 第一行：存储下拉 + 上一级 + 面包屑 + 统计 + 右上角两个只读动作。
-  // 卡片不再重复页面标题，这一行本身就是这个页面的「工具条」。
   const bar = element('div', 'browser-bar');
   bar.appendChild(select);
-  const up = iconButton('browser-up', 'chevron-up', '上一级', () => {
-    if (browserState.parent) navigateBrowser(browserState.parent);
-  });
-  bar.appendChild(up);
-  const crumbs = element('nav', 'browser-crumbs');
-  crumbs.setAttribute('aria-label', '当前路径');
-  bar.appendChild(crumbs);
-  const count = element('span', 'browser-count', '');
-  bar.appendChild(count);
-  // 两个动作收在一个容器里：窄屏换行时它们一起贴右边，不会各自散落。
-  const actions = element('div', 'browser-actions');
-  const refresh = iconButton('browser-action', 'refresh', '刷新目录（绕过缓存）', () =>
-    loadBrowser(true),
-  );
-  actions.appendChild(refresh);
-  const copy = iconButton('browser-action', 'copy', '复制当前路径', () => copyBrowserPath());
-  actions.appendChild(copy);
-  bar.appendChild(actions);
-  body.appendChild(bar);
+  const pathBar = createBrowserPathBar();
+  bar.appendChild(pathBar.wrap);
 
-  // 第二行：目录内搜索（纯前端过滤，不发请求）+ 当前目录的运行入口。
-  const toolbar = element('div', 'browser-toolbar');
+  const runTask = button('btn btn-primary btn-small browser-run', '运行任务', 'play', () =>
+    triggerBrowserRun(),
+  );
+  runTask.classList.add('is-hidden');
+  bar.appendChild(runTask);
+
+  const count = element('span', 'browser-count', '');
+  const searchBox = element('div', 'browser-search');
+  searchBox.appendChild(icon('search', 'icon-sm browser-search-icon'));
   const search = document.createElement('input');
   search.type = 'search';
-  search.className = 'input browser-search';
+  search.className = 'browser-search-input';
   search.placeholder = '搜索当前目录…';
   search.setAttribute('aria-label', '搜索当前目录');
+  search.title = '输入关键词过滤当前目录（Esc 清空）';
   search.value = browserState.keyword;
   search.addEventListener('input', () => {
     browserState.keyword = search.value;
     renderBrowserRows();
   });
-  toolbar.appendChild(search);
-  const runTask = button('btn btn-primary btn-small browser-run', '运行任务', 'play', () =>
-    triggerBrowserRun(),
-  );
-  runTask.classList.add('is-hidden');
-  toolbar.appendChild(runTask);
-  toolbar.appendChild(element('span', 'browser-hint', '仅生成本地 strm，不改动远端文件'));
-  body.appendChild(toolbar);
+  search.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (search.value) {
+        search.value = '';
+        browserState.keyword = '';
+        renderBrowserRows();
+      } else {
+        search.blur();
+      }
+    }
+  });
+  searchBox.appendChild(search);
+  const side = element('div', 'browser-toolbar-side');
+  side.appendChild(searchBox);
+  side.appendChild(count);
+  bar.appendChild(side);
 
-  // 第三部分：名称 / 大小 / 修改时间。名称可点击排序，目录永远排在文件前面。
-  const scroller = element('div', 'table-wrap');
+  const up = iconButton('browser-action', 'chevron-up', '上一级', () => {
+    if (browserState.parent) navigateBrowser(browserState.parent);
+  });
+  const actions = element('div', 'browser-actions');
+  actions.appendChild(up);
+  const copy = iconButton('browser-action', 'copy', '复制当前路径', () => copyBrowserPath());
+  actions.appendChild(copy);
+  const refresh = iconButton('browser-action', 'refresh', '刷新目录（绕过缓存）', () =>
+    loadBrowser(true),
+  );
+  actions.appendChild(refresh);
+  bar.appendChild(actions);
+  body.appendChild(bar);
+
+  const scroller = element('div', 'table-wrap browser-table-wrap');
   const table = element('table', 'data-table browser-table');
   const thead = element('thead');
   const headRow = element('tr');
@@ -1496,7 +1528,21 @@ function renderBrowserSection(container, section, heading) {
   wrapper.appendChild(body);
   container.appendChild(wrapper);
 
-  browserView = { select, refresh, copy, up, crumbs, count, search, runTask, nameHead, sort, tbody };
+  browserView = {
+    select,
+    refresh,
+    copy,
+    up,
+    count,
+    search,
+    runTask,
+    nameHead,
+    sort,
+    tbody,
+    scroller,
+    pathInput: pathBar.input,
+    pathSynced: browserState.path,
+  };
   if (browserState.alist && !browserState.loaded && !browserState.loading) {
     loadBrowser(false);
   } else {
@@ -1504,20 +1550,14 @@ function renderBrowserSection(container, section, heading) {
   }
 }
 
-/** 进入某个目录（点击面包屑或下一级目录）。 */
 function navigateBrowser(path) {
+  closeBrowserPathMenu();
   browserState.path = path;
   browserState.keyword = '';
   if (browserView) browserView.search.value = '';
   loadBrowser(false);
 }
 
-/**
- * 拉取当前目录的条目。
- *
- * `refresh=true` 只由「刷新」按钮触发：它会绕过 AList 的目录缓存真实回源，
- * 网盘上可能要几秒；日常翻目录走缓存，保证操作是即时的。
- */
 async function loadBrowser(refresh) {
   const st = browserState;
   if (!st.alist) {
@@ -1544,7 +1584,6 @@ async function loadBrowser(refresh) {
     });
     if (redirectIfUnauthorized(response)) return;
     const data = await response.json().catch(() => ({}));
-    // 期间已经切了目录 / 换了存储：这份响应属于过去，直接丢弃。
     if (seq !== st.seq) return;
     if (!response.ok) throw new Error(data.message || `读取目录失败（HTTP ${response.status}）`);
 
@@ -1565,7 +1604,6 @@ async function loadBrowser(refresh) {
   }
 }
 
-/** 复制当前路径到剪贴板（失败只提示，不打断浏览）。 */
 async function copyBrowserPath() {
   const path = browserState.path || '/';
   try {
@@ -1579,18 +1617,49 @@ async function copyBrowserPath() {
   }
 }
 
-/** 表格里的占位行（空目录 / 加载中 / 出错）。colSpan 覆盖三列。 */
-function browserMessageRow(text, isError) {
+function browserStateRow(iconName, title, hint, isError) {
   const row = element('tr');
-  const cell = element('td', isError ? 'browser-empty is-error' : 'browser-empty', text);
+  const cell = element('td', isError ? 'browser-state is-error' : 'browser-state');
   cell.colSpan = 3;
+  const box = element('div', 'browser-state-box');
+  box.appendChild(icon(iconName, 'browser-state-icon'));
+  box.appendChild(element('p', 'browser-state-title', title));
+  if (hint) box.appendChild(element('p', 'browser-state-hint', hint));
+  cell.appendChild(box);
   row.appendChild(cell);
   return row;
 }
 
-/** 一行条目：目录名是可点按钮，文件名是纯文本（本页不做任何文件操作）。 */
+function browserSkeletonRows(total) {
+  const rows = [];
+  for (let index = 0; index < total; index += 1) {
+    const row = element('tr', 'row browser-row is-skeleton');
+    row.setAttribute('aria-hidden', 'true');
+    const nameCell = element('td', 'cell-name');
+    const nameBar = element('span', 'browser-skeleton');
+    nameBar.style.width = `${44 + ((index * 37) % 40)}%`;
+    nameCell.appendChild(nameBar);
+    const sizeCell = element('td', 'browser-size');
+    const sizeBar = element('span', 'browser-skeleton');
+    sizeBar.style.width = '48px';
+    sizeCell.appendChild(sizeBar);
+    const timeCell = element('td', 'browser-time');
+    const timeBar = element('span', 'browser-skeleton');
+    timeBar.style.width = '132px';
+    timeCell.appendChild(timeBar);
+    row.appendChild(nameCell);
+    row.appendChild(sizeCell);
+    row.appendChild(timeCell);
+    rows.push(row);
+  }
+  return rows;
+}
+
+const BROWSER_ROW_CLICK_GUARD = 400;
+let browserRowClickAt = 0;
+
 function browserRow(entry) {
-  const row = element('tr', entry.is_dir ? 'row browser-row is-dir' : 'row browser-row');
+  const row = element('tr', entry.is_dir ? 'row browser-row is-dir is-clickable' : 'row browser-row');
   const nameCell = element('td', 'cell-name');
   const name = element(
     entry.is_dir ? 'button' : 'span',
@@ -1598,7 +1667,13 @@ function browserRow(entry) {
   );
   if (entry.is_dir) {
     name.type = 'button';
-    name.addEventListener('click', () => navigateBrowser(entry.path));
+    row.addEventListener('click', (event) => {
+      if (event.detail > 1) return;
+      const now = Date.now();
+      if (now - browserRowClickAt < BROWSER_ROW_CLICK_GUARD) return;
+      browserRowClickAt = now;
+      navigateBrowser(entry.path);
+    });
   }
   name.appendChild(icon(entry.is_dir ? 'folder' : 'file-text'));
   name.appendChild(element('span', 'browser-name-text', entry.name));
@@ -1606,7 +1681,6 @@ function browserRow(entry) {
   nameCell.appendChild(name);
   row.appendChild(nameCell);
   row.appendChild(element('td', 'browser-size', entry.is_dir ? '—' : formatBytes(entry.size)));
-  // 时间给两份：宽屏带秒，窄屏只留日期。用 CSS 切换，不依赖 JS 监听窗口尺寸。
   const timeCell = element('td', 'browser-time');
   timeCell.appendChild(element('span', 'browser-time-full', formatRemoteTime(entry.modified)));
   timeCell.appendChild(element('span', 'browser-time-short', formatRemoteDate(entry.modified)));
@@ -1614,12 +1688,6 @@ function browserRow(entry) {
   return row;
 }
 
-/**
- * 触发当前目录的子树运行。
- *
- * 服务端会用自己的生效配置再匹配一次任务并校验路径边界；这里只做按钮反馈。
- * 接口按 202 立即返回，真正的生成/清理在同一任务的日志里查看。
- */
 async function triggerBrowserRun() {
   const task = browserMatchingTask();
   if (!task || browserState.running) return;
@@ -1644,7 +1712,6 @@ async function triggerBrowserRun() {
   } catch (err) {
     toast('error', err.message || '触发运行失败');
   } finally {
-    // 冷却 1.5s：202 返回很快，没有这段禁用会看不出"已点击"，也容易连点。
     setTimeout(() => {
       if (st.runSeq === seq) {
         st.running = false;
@@ -1654,40 +1721,23 @@ async function triggerBrowserRun() {
   }
 }
 
-/** 重绘动态部分：面包屑、统计、排序指示、表格。搜索框不重建，焦点不丢。 */
 function renderBrowserRows() {
   const view = browserView;
   if (!view) return;
   const st = browserState;
 
-  // 面包屑：根 + 每一级，点任意一级直接回跳。
-  view.crumbs.textContent = '';
-  const segments = String(st.path || '/')
-    .split('/')
-    .filter(Boolean);
-  const root = element('button', segments.length ? 'browser-crumb' : 'browser-crumb is-current', '/');
-  root.type = 'button';
-  root.addEventListener('click', () => navigateBrowser('/'));
-  view.crumbs.appendChild(root);
-  let accumulated = '';
-  segments.forEach((segment, index) => {
-    accumulated += `/${segment}`;
-    const target = accumulated;
-    view.crumbs.appendChild(element('span', 'browser-sep', '/'));
-    const isCurrent = index === segments.length - 1;
-    const crumb = element('button', isCurrent ? 'browser-crumb is-current' : 'browser-crumb', segment);
-    crumb.type = 'button';
-    crumb.title = target;
-    crumb.addEventListener('click', () => navigateBrowser(target));
-    view.crumbs.appendChild(crumb);
-  });
-
   const hasStorages = browserStorages().length > 0;
+  view.pathInput.disabled = !hasStorages;
+  if (view.pathSynced !== st.path || document.activeElement !== view.pathInput) {
+    view.pathInput.value = st.path || '/';
+    view.pathSynced = st.path;
+  }
+
   const task = browserMatchingTask();
   view.up.disabled = !st.parent;
   view.copy.disabled = !st.alist;
   view.refresh.disabled = !st.alist || st.loading;
-  // 按钮只在「当前存储 + 当前路径」唯一命中一个任务时出现。
+  view.refresh.classList.toggle('is-running', st.loading);
   view.runTask.classList.toggle('is-hidden', !task);
   view.runTask.disabled = !task || st.loading || st.running;
   view.runTask.title = task ? `运行任务「${task.id}」：处理当前目录及子目录` : '';
@@ -1697,7 +1747,6 @@ function renderBrowserRows() {
   const matched = keyword
     ? st.entries.filter((entry) => String(entry.name).toLowerCase().includes(keyword))
     : st.entries.slice();
-  // 目录恒在前；同级按名称自然排序（1 < 2 < 10），倒序只影响同级顺序。
   matched.sort((left, right) => {
     if (Boolean(left.is_dir) !== Boolean(right.is_dir)) return left.is_dir ? -1 : 1;
     const order = String(left.name).localeCompare(String(right.name), 'zh-Hans-CN', {
@@ -1721,31 +1770,33 @@ function renderBrowserRows() {
     view.count.textContent = '';
   }
 
+  view.scroller.classList.toggle('is-refreshing', st.loading && st.entries.length > 0);
   view.tbody.textContent = '';
   if (!hasStorages) {
     view.tbody.appendChild(
-      browserMessageRow('还没有 AList 客户端，请先在「AList 服务器」里添加并保存'),
+      browserStateRow('folder', '还没有 AList 客户端', '请先在「AList 服务器」里添加并保存'),
     );
     return;
   }
   if (st.loading && !st.entries.length) {
-    view.tbody.appendChild(browserMessageRow('正在读取目录…'));
+    for (const row of browserSkeletonRows(6)) view.tbody.appendChild(row);
     return;
   }
   if (st.error) {
-    view.tbody.appendChild(browserMessageRow(st.error, true));
+    view.tbody.appendChild(browserStateRow('alert', st.error, '可以点右上角刷新重试', true));
     return;
   }
   if (!matched.length) {
     view.tbody.appendChild(
-      browserMessageRow(keyword ? '没有匹配的项，换个关键词试试' : '该目录为空'),
+      keyword
+        ? browserStateRow('search', '没有匹配的项', '换个关键词，或按 Esc 清空搜索')
+        : browserStateRow('folder', '该目录为空', '可以回上一级，或在地址栏里换一个目录'),
     );
     return;
   }
   for (const entry of matched) view.tbody.appendChild(browserRow(entry));
 }
 
-/* ---------------- 渲染：列表分区（表格 + 展开编辑） ---------------- */
 
 function columnsOf(section) {
   const columns = ((section.table && section.table.columns) || []).map((column) => ({
@@ -1753,8 +1804,6 @@ function columnsOf(section) {
     label: column.label,
     kind: column.kind || 'text',
     map: column.map || null,
-    // tones：枚举值 → 胶囊色号（Jellyfin 紫 / Emby 绿）。这里必须显式透传，
-    // 早先把 column 重建成了白名单对象，schema 里的新字段会被默默丢掉
     tones: column.tones || null,
   }));
   if (section.next_run) columns.push({ key: '__next_run', label: '下次运行', kind: 'next_run' });
@@ -1767,7 +1816,6 @@ function isExpanded(section, index) {
   return state.expanded.has(`${section.key}#${index}`);
 }
 
-/** 丢弃弹窗内未保存的改动，恢复打开时的条目快照。 */
 function discardEditorDraft() {
   const snapshot = state.editorSnapshot;
   if (!snapshot) return;
@@ -1781,7 +1829,6 @@ function discardEditorDraft() {
   syncDirty();
 }
 
-/** 关闭配置编辑弹窗。默认视为「取消」，未点保存的改动一律丢弃。 */
 function closeEditor(sync = true, keepDraft = false) {
   if (!editorModal && state.expanded.size === 0 && !state.editorSnapshot) return;
   closeAlistBrowser();
@@ -1796,7 +1843,6 @@ function closeEditor(sync = true, keepDraft = false) {
   if (sync) render();
 }
 
-/** 把一行的配置编辑放进弹窗；created 表示这是刚新增、尚未保存的条目。 */
 function openEditor(section, index, created = false) {
   const items = state.config[section.key] || [];
   if (!items[index]) return;
@@ -1838,7 +1884,6 @@ function openEditor(section, index, created = false) {
   render();
 }
 
-/** 每次重绘都按当前数据重建弹窗内容，字段联动与校验定位继续生效。 */
 function renderEditorModal() {
   if (!editorModal) return;
   const key = [...state.expanded][0];
@@ -1907,8 +1952,6 @@ function renderListSection(container, section, heading) {
 
   const actions = element('div', 'card-actions');
   if (section.module) {
-    // 「运行所有」是分区级次要动作，用次级按钮；主按钮留给「添加」，一屏只有
-    // 一个实心蓝，避免两个同权重色块互相稀释。
     actions.appendChild(button('btn btn-ghost', '运行所有', 'bolt', () => runAll(section)));
   }
   if (section.addable) {
@@ -2013,8 +2056,6 @@ function renderRow(section, item, index, columns) {
 }
 
 function refToneHash(text) {
-  // FNV-1a：比 h*31 在少量中文短串上分布更均匀（h*31 会把「我的Alist」「OpenList」
-  // 一起丢进同一档，正好是最需要区分的两个）
   let hash = 0x811c9dc5;
   for (let i = 0; i < text.length; i += 1) {
     hash ^= text.charCodeAt(i);
@@ -2023,10 +2064,6 @@ function refToneHash(text) {
   return hash;
 }
 
-/**
- * 按实体名取色号：同一名称永远是同一色；若该色已被本轮另一个名称占用，顺延到
- * 下一个空位——只有两三个存储时，哈希撞档会让相邻两行同色，正好失去区分作用。
- */
 function refTone(text) {
   const cached = refToneMap.get(text);
   if (cached) return `tone-${cached}`;
@@ -2066,8 +2103,6 @@ function cellContent(section, item, column) {
       const text = raw == null ? '' : String(raw);
       if (!text) return element('span', 'cell-dim', '—');
       const label = (column.map && column.map[text]) || text;
-      // tones 由 schema 指定枚举值 → 色号（如 Jellyfin 紫、Emby 绿）。只有需要一眼
-      // 分辨的枚举才配胶囊，其余 map 列仍走纯文本，避免满屏都是小胶囊。
       const tone = column.tones && column.tones[text];
       return tone
         ? element('span', `chip-ref tone-${tone}`, label)
@@ -2102,7 +2137,6 @@ function addItem(section) {
   const items = Array.isArray(state.config[section.key]) ? state.config[section.key] : [];
   state.config[section.key] = items;
   items.push(deepClone(section.template || {}));
-  // 新条目直接打开编辑弹窗，填完点「保存」才落盘；取消则整条移除。
   openEditor(section, items.length - 1, true);
   markDirty();
 }
@@ -2114,7 +2148,6 @@ function removeItem(section, index, item) {
   }
   const label = item && item.id ? item.id : `第 ${index + 1} 个${section.item_label}`;
   if (!window.confirm(`确认删除「${label}」？删除后立即保存并生效。`)) return;
-  // 删除是确认动作，不能被「取消编辑」回滚。
   state.editorSnapshot = null;
   closeEditor(false);
   const items = state.config[section.key] || [];
@@ -2124,7 +2157,6 @@ function removeItem(section, index, item) {
   save();
 }
 
-/* ---------------- 表单字段 ---------------- */
 
 function renderField(section, item, index, field) {
   if (field.visible_when) {
@@ -2147,7 +2179,6 @@ function renderField(section, item, index, field) {
 
   if (field.help) wrapper.appendChild(element('p', 'field-help', field.help));
   wrapper.dataset.field = path;
-  // 弹窗内所有控件统一标记，任务运行时由 syncLocks 就地禁用（不重绘、不丢焦点）。
   for (const control of wrapper.querySelectorAll('input, select, textarea, button')) {
     control.classList.add('lock-sensitive');
   }
@@ -2225,7 +2256,6 @@ function controlFor(section, item, field, controlId, wrapper) {
         input.type = hidden ? 'text' : 'password';
         toggle.textContent = hidden ? '隐藏' : '显示';
       });
-      // MediaWarp 的 server.auth 是非空字符串字段，空值必须写成 "" 而不是 null。
       input.addEventListener('input', () =>
         commit(field.keep_empty ? input.value.trim() : emptyToNull(input.value)),
       );
@@ -2235,7 +2265,6 @@ function controlFor(section, item, field, controlId, wrapper) {
       return;
     }
     case 'cron': {
-      // 定时字段：保留手输 6 段表达式，同时提供「随机」在每天 00:00–23:59 内取一个时刻。
       const row = element('div', 'input-row');
       const input = textInput(field, controlId, value, 'text');
       input.addEventListener('input', () => {
@@ -2268,7 +2297,6 @@ function controlFor(section, item, field, controlId, wrapper) {
       return;
     }
     case 'alist_path': {
-      // 路径类字段：保留手输能力，同时提供「浏览」从 AList 上已有的目录里选。
       const row = element('div', 'input-row');
       const input = textInput(field, controlId, value, 'text');
       input.addEventListener('input', () => {
@@ -2301,10 +2329,6 @@ function controlFor(section, item, field, controlId, wrapper) {
   }
 }
 
-/**
- * 生成 6 段 cron（秒固定 0，分与时随机），即「每天 00:00–23:59 内的随机时刻」。
- * 传入当前值时会重试，尽量不生成与原来完全相同的表达式。
- */
 function randomDailyCron(current) {
   const existing = current == null ? '' : String(current).trim();
   const pick = () => `0 ${Math.floor(Math.random() * 60)} ${Math.floor(Math.random() * 24)} * * *`;
@@ -2470,11 +2494,9 @@ function resolutionControl(item, field, controlId) {
   return wrapper;
 }
 
-/* ---------------- AList 目录浏览 ---------------- */
 
 let browserClose = null;
 
-/** 关闭已打开的目录选择器（如果有）。 */
 function closeAlistBrowser() {
   if (!browserClose) return;
   const dispose = browserClose;
@@ -2482,12 +2504,6 @@ function closeAlistBrowser() {
   dispose();
 }
 
-/**
- * 打开 AList 目录选择器。
- *
- * 选用的是任务上已经配置好的 AList 客户端，目录由后端用该客户端的登录态
- * 实时列出，因此用户不需要手打路径，也不会因为路径拼错导致任务扫描失败。
- */
 function openAlistBrowser(item, field, input) {
   const alistId = String(getPath(item, field.alist_ref || 'alist') || '').trim();
   if (!alistId) {
@@ -2617,34 +2633,23 @@ function openAlistBrowser(item, field, input) {
   load(currentPath);
 }
 
-/* ---------------- 任务运行日志 ---------------- */
 
 let taskLogClose = null;
 
-/** 日志行格式与后端 `task_log.rs` 一致：`MM-DD HH:MM:SS [LEVEL] 消息`。 */
 const LOG_LINE_RE = /^(\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+(?:(\[(?:ERROR|WARN|DEBUG|TRACE)\])\s+)?([\s\S]*)$/;
 
-/**
- * 动作词 → 颜色。同一动作在所有任务里必须是同一个颜色，因此只在这里维护一份
- * 映射：生成类（写文件）绿、下载/复制类（搬伴生文件）橙、删除类（清理本地）红。
- */
 const LOG_OP_RULES = [
   { className: 'log-op-delete', pattern: /^删除/ },
   { className: 'log-op-fetch', pattern: /^(下载|复制)/ },
   { className: 'log-op-make', pattern: /^(生成|更新|写入)/ },
 ];
 
-/** 日志行距离底部多少像素内仍视为「贴底」，用于决定新行是否自动跟随滚动。 */
 const LOG_BOTTOM_TOLERANCE = 18;
 
 function logOpRule(message) {
   return LOG_OP_RULES.find((rule) => rule.pattern.test(message)) || null;
 }
 
-/**
- * 单行日志的富文本渲染：整行按动作类型上色（生成绿 / 下载橙 / 删除红），动作词
- * 再加粗，时间戳与级别标记降透明度。非动作行保持正文色，避免满屏彩色。
- */
 function renderLogLine(line) {
   const node = element('div', 'log-line');
   const matched = LOG_LINE_RE.exec(line);
@@ -2681,11 +2686,6 @@ function closeTaskLog() {
   dispose();
 }
 
-/**
- * 打开单个任务的日志。弹层期间每 0.5 秒重新拉取同一个任务的日志，因此运行中
- * 新增的行会持续追加；关闭后立刻停止轮询，不留后台请求。同一时刻只保留一个
- * 在途请求，避免高频轮询时响应乱序或请求堆积。
- */
 function openTaskLog(section, item) {
   const module = section.module;
   const id = String(item.id || '').trim();
@@ -2698,7 +2698,6 @@ function openTaskLog(section, item) {
   closeEditor();
 
   let disposed = false;
-  // null 表示尚未渲染过，保证首次（哪怕是空日志）也画出空态提示。
   let lastLines = null;
   let running = false;
   let inFlight = false;
@@ -2726,7 +2725,6 @@ function openTaskLog(section, item) {
   document.body.appendChild(mask);
 
   function renderLines(lines) {
-    // 用户往上翻看历史时不强行拽回底部。
     const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - LOG_BOTTOM_TOLERANCE;
     body.textContent = '';
     if (!lines.length) {
@@ -2765,7 +2763,6 @@ function openTaskLog(section, item) {
         lines.length !== lastLines.length ||
         lines.some((line, index) => line !== lastLines[index]);
       lastLines = lines;
-      // 后端 running 来自调度闸门；面板刚点「立即运行」时 pending 也算运行中。
       running = Boolean(data.running) || isRunning(`${module}:${id}`);
       if (changed) renderLines(lines);
       updateStatus();
@@ -2805,7 +2802,6 @@ function openTaskLog(section, item) {
   refresh();
 }
 
-/* ---------------- 立即运行 ---------------- */
 
 function isRunning(key) {
   if (!key || key.endsWith(':')) return false;
@@ -2925,14 +2921,12 @@ async function pollRuntime() {
       const data = await response.json();
       state.runtime = data.runtime || {};
 
-      // 后端已经报告该任务在运行（或已经跑完），乐观标记就可以撤掉了。
       const running = state.runtime.running || [];
       for (const key of Array.from(state.pending)) {
         if (running.includes(key)) state.pending.delete(key);
       }
       syncRuntimeUi();
 
-      // 外部编辑或其它会话改动了配置：本地没有草稿时自动同步，保持界面与运行态一致。
       const versionChanged =
         (data.version != null && data.version !== state.version) ||
         (data.web_version != null && data.web_version !== state.webVersion);
@@ -2941,13 +2935,8 @@ async function pollRuntime() {
       }
     }
   } catch (err) {
-    /* 轮询失败不打扰用户，下一轮重试 */
   }
 
-  // 兜底：触发后 20 秒仍未观测到运行状态，撤掉乐观标记，避免按钮永久卡住。
-  // 兜底计时不能被「其它任务仍在运行」卡住：那会让未被后端确认的 pending key
-  // 一直滞留、轮询永不停止。anyRunning() 仍会依据 state.runtime.running 保住
-  // 真正运行中的任务，所以这里可以独立计数。
   if (state.pending.size) {
     state.pendingTimer = (state.pendingTimer || 0) + 1;
     if (state.pendingTimer * POLL_INTERVAL > 20000) {
@@ -2958,10 +2947,8 @@ async function pollRuntime() {
   } else {
     state.pendingTimer = 0;
   }
-  // 轮询常驻：运行中任务的锁定状态需要随时开始 / 解除，不能随任务结束而停。
 }
 
-/* ---------------- 编辑状态、锁定与保存反馈 ---------------- */
 
 const SAVE_STATUS_TEXT = {
   saved: '全部更改已实时生效',
@@ -2980,7 +2967,6 @@ function setSaveStatus(kind, text) {
   node.textContent = text || SAVE_STATUS_TEXT[kind] || SAVE_STATUS_TEXT.saved;
 }
 
-/** 依据与上次保存快照的差异重算 dirty，并同步顶部状态。 */
 function syncDirty() {
   state.dirty =
     JSON.stringify(businessPayload()) !== state.savedBusiness ||
@@ -2994,13 +2980,11 @@ function markDirty() {
   setSaveStatus('dirty');
 }
 
-/** 只有带 module 的任务分区、且该任务正在运行时才锁定。 */
 function isLocked(section, item) {
   if (!section || !section.module || !item || !item.id) return false;
   return isRunning(`${section.module}:${item.id}`);
 }
 
-/** 就地更新锁定状态，不重绘 DOM，避免打断正在输入的用户。 */
 function syncLocks() {
   for (const root of document.querySelectorAll('[data-lock-key]')) {
     const key = root.dataset.lockKey || '';
@@ -3030,7 +3014,6 @@ function clearFieldErrors() {
   }
 }
 
-/** 校验失败时打开出错行的编辑弹窗，否则字段根本不在 DOM 里。 */
 function revealErrorFields(errors) {
   for (const error of errors) {
     const match = /^([A-Za-z0-9_]+)\[(\d+)\]/.exec(error.field || '');
@@ -3064,7 +3047,6 @@ function applyErrors(errors) {
   showAlert('error', `配置校验未通过（${errors.length} 处问题），已定位到具体字段`, details);
 }
 
-/* ---------------- 保存（保存即实时生效） ---------------- */
 
 function setBusy(busy) {
   if (busy) setSaveStatus('saving');
@@ -3098,17 +3080,9 @@ function reportSaveFailure(response, data, label) {
   toast('error', message);
 }
 
-/**
- * 保存当前所有改动，返回是否全部成功。
- *
- * 成功后只更新本地快照与版本号，不调用 refresh()：重绘会打断正在输入的表单。
- * 运行时状态与「运行中」标记由常驻轮询负责刷新。
- */
 async function save() {
   if (state.saving) return false;
 
-  // 两份配置分别判定是否有改动：只提交真正改过的那一份，避免无谓地推进
-  // 另一份配置的版本号（也就不会让其他会话白白遇到 409）。
   const businessDirty = JSON.stringify(businessPayload()) !== state.savedBusiness;
   const webDirty = JSON.stringify(webPayload()) !== state.savedWeb;
   if (!businessDirty && !webDirty) {
@@ -3161,7 +3135,6 @@ async function save() {
 
     syncDirty();
     toast('ok', businessOk && webOk ? '两份配置已保存并实时生效' : '配置已保存并实时生效');
-    // 自动重启这类「成功但值得告知」的信息用成功提示，不混入警告。
     for (const note of okNotes) toast('ok', note);
     if (notes.length) {
       for (const note of notes) toast('warn', note);
@@ -3180,7 +3153,6 @@ async function save() {
   }
 }
 
-/** 弹窗内「保存」：成功才关闭，失败时保留弹窗与已填内容。 */
 async function saveEditor() {
   const ok = await save();
   if (!ok) return;
@@ -3188,17 +3160,7 @@ async function saveEditor() {
   closeEditor();
 }
 
-/* ---------------- 滚动入场（渐进增强） ---------------- */
 
-/**
- * 卡片进入视口时淡入上移。
- *
- * 只做视觉增强，不参与任何功能：
- * - 没有 IntersectionObserver、或用户开启「减弱动态效果」时完全不启用，内容直接可见；
- * - 首屏内的元素当场标记为已入场，只有折叠以下的元素才先隐藏再观察，
- *   所以不会因为脚本没跑完而出现空白；
- * - 每次重绘（render）都会重新判定，避免轮询或切换分区后卡片停在隐藏态。
- */
 const REVEAL_SELECTOR = '.content > .card, .content > .segmented';
 let revealObserver = null;
 
@@ -3225,19 +3187,16 @@ function revealOnScroll() {
   for (const node of document.querySelectorAll(REVEAL_SELECTOR)) {
     node.classList.add('reveal');
     node.classList.remove('is-in');
-    // 已在视口内（或视口高度未知）→ 直接显示，不做入场动画。
     if (!viewport || node.getBoundingClientRect().top < viewport * 0.94) {
       node.classList.add('is-in');
       continue;
     }
-    // 逐个错开 60ms，最多错 4 档：同屏卡片不多，再多只会让最后一张明显迟到。
     node.style.setProperty('--reveal-delay', `${Math.min(index, 4) * 60}ms`);
     index += 1;
     revealObserver.observe(node);
   }
 }
 
-/* ---------------- 启动 ---------------- */
 
 function bindChrome() {
   byId('btn-theme').addEventListener('click', toggleTheme);
@@ -3255,7 +3214,6 @@ function bindChrome() {
       render();
       return;
     }
-    // 页面没变、只是 hash 指向了另一个分栏：重绘即可，resolveTab 会读到新 hash
     render();
   });
   window.addEventListener('beforeunload', (event) => {

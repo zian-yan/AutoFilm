@@ -23,10 +23,6 @@ use super::{
     },
 };
 
-/// 单次数据源响应允许的最大体积。
-///
-/// RSS 与目录接口返回的都是元数据，10 MiB 已经非常宽松；设置上限可以避免
-/// 异常或恶意响应把内存吃满。
 const MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -223,10 +219,6 @@ impl<T: TimeZone> Ani2Alist<T> {
     }
 }
 
-/// 读取响应体，并限制累计体积。
-///
-/// `Response::text()` / `bytes()` 会把整个响应读进内存，异常或恶意响应可以
-/// 直接把内存吃满，因此这里按块累计并在超限时立即中止。
 async fn read_limited(response: reqwest::Response, url: &str) -> Result<String> {
     if let Some(length) = response.content_length() {
         if length > MAX_RESPONSE_BYTES {

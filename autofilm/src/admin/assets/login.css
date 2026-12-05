@@ -1,18 +1,3 @@
-/*
- * AutoFilm 登录页 —— "Apple Glass" 视觉
- *
- * 与主面板共用同一套设计令牌（SF 字体栈 / 系统蓝 / 大圆角 / 毛玻璃 /
- * iOS 转场曲线），但不加载 app.css：登录页只服务未认证用户，保持极简独立。
- * 层级规则与 app.css 头部的「层级契约」一致，两处修改需同步。
- *
- * 视觉上比面板多走一步：舞台背景带三团极柔的辉光，卡片浮在辉光之上做毛玻璃 ——
- * 这是 apple.com 与 WWDC 页面常用的"安静但有纵深"的做法。纯 CSS 实现，
- * 不引入任何外部资源（符合 CSP 同源约束，style-src 'self' 也不允许内联样式）。
- *
- * 性能：整页只有卡片这一块模糊层，模糊半径 30px；辉光层是固定定位的静态渐变，
- * 不参与重绘。系统开启「减弱透明度」或浏览器不支持背景模糊时，卡片退化为
- * 不透明表面，观感与功能都不受影响。
- */
 
 :root {
   --font-sans:
@@ -51,7 +36,6 @@
   --dur-fast: 140ms;
 }
 
-/* ==================== 主题：浅色 ==================== */
 
 html[data-theme="light"] {
   color-scheme: light;
@@ -89,7 +73,6 @@ html[data-theme="light"] {
   --glow-3: rgba(48, 209, 88, 0.07);
 }
 
-/* ==================== 主题：深色 ==================== */
 
 html[data-theme="dark"] {
   color-scheme: dark;
@@ -158,9 +141,6 @@ body {
     color var(--dur) var(--ease);
 }
 
-/* 舞台辉光：三团大半径径向渐变，用伪元素承载，不参与布局、不拦截指针。
-   它们是玻璃卡片"能透出东西"的唯一来源 —— 没有这层底色，模糊与半透明
-   在纯色背景上等于看不出来。 */
 body::before {
   content: "";
   position: fixed;
@@ -184,7 +164,6 @@ body::before {
   padding: var(--s-6);
 }
 
-/* 玻璃卡片：半透明底 + 模糊 + 上沿一线高光 + 层次化阴影，让辉光透过卡片形成纵深 */
 .login-card {
   display: flex;
   flex-direction: column;
@@ -215,7 +194,6 @@ body::before {
   margin-bottom: var(--s-2);
 }
 
-/* 与面板一致的品牌标记：圆角方块 + 单色字符 + 内高光 */
 .brand-mark {
   display: inline-flex;
   align-items: center;
@@ -239,7 +217,6 @@ body::before {
   line-height: 1.2;
 }
 
-/* L0：登录页唯一的大标题，字号与字距按 Apple 的"大而不重"取值 */
 .brand-text strong {
   font-size: var(--t-display);
   font-weight: var(--w-semibold);
@@ -261,15 +238,12 @@ body::before {
   gap: var(--s-2);
 }
 
-/* L3 */
 .field-label {
   font-size: var(--t-label);
   font-weight: var(--w-semibold);
   color: var(--ink);
 }
 
-/* L2：填充式输入，聚焦时才浮起为表面色 + 系统蓝环。
-   不加 backdrop-filter：输入框随每次按键重绘，模糊会拖慢输入。 */
 .field input {
   width: 100%;
   height: 48px;
@@ -278,7 +252,7 @@ body::before {
   border-radius: var(--r-md);
   background: var(--field-bg);
   font-family: inherit;
-  font-size: 16px; /* ≥16px 可避免 iOS Safari 聚焦时自动放大页面 */
+  font-size: 16px;
   font-weight: var(--w-normal);
   color: var(--ink);
   outline: none;
@@ -302,7 +276,6 @@ body::before {
   color: var(--faint);
 }
 
-/* 唯一的大面积强调色 */
 .btn-submit {
   display: inline-flex;
   align-items: center;
@@ -351,7 +324,6 @@ body::before {
   cursor: default;
 }
 
-/* 登录有效期的说明：辅助信息，字号与颜色都弱于表单标签，不抢「登录」按钮的注意力 */
 .login-hint {
   margin: var(--s-3) 0 0;
   font-size: var(--t-label);
@@ -383,7 +355,6 @@ body::before {
   display: none !important;
 }
 
-/* ==================== 响应式 ==================== */
 
 @media (max-width: 480px) {
   .login-stage {
@@ -396,9 +367,7 @@ body::before {
   }
 }
 
-/* ==================== 降级方案 ==================== */
 
-/* 系统开启「减弱透明度」：卡片退化为不透明表面，模糊与辉光一并关掉 */
 @media (prefers-reduced-transparency: reduce) {
   .login-card {
     backdrop-filter: none;
@@ -411,7 +380,6 @@ body::before {
   }
 }
 
-/* 浏览器不支持背景模糊：同样退到不透明表面 */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .login-card {
     background: var(--surface);

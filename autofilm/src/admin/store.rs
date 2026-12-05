@@ -1,9 +1,3 @@
-//! 配置的共享存储。
-//!
-//! 同一份代码服务两份互不相干的配置：业务配置（`config.yaml`）与面板配置
-//! （`web.yaml`）。二者各自持有独立的 [`Store`] 实例，因此版本号、修改时间
-//! 与写盘路径都是分开的——保存其中一份不会推进另一份的版本号，也不会因为
-//! 版本冲突把另一份的改动顶掉。
 
 use std::{
     fs,
@@ -17,9 +11,7 @@ use crate::{
     web_config::WebConfig,
 };
 
-/// 可被 [`Store`] 持久化的配置类型。
 pub trait Persist: Clone {
-    /// 把自身写到指定路径，实现方需保证原子写与权限收紧。
     fn persist(&self, path: &Path) -> Result<()>;
 }
 
@@ -35,17 +27,12 @@ impl Persist for WebConfig {
     }
 }
 
-/// 配置快照：一份可安全克隆的配置副本与其版本号。
 #[derive(Debug, Clone)]
 pub struct Snapshot<T> {
     pub config: T,
     pub version: u64,
 }
 
-/// 一份配置的共享存储。
-///
-/// 配置本体保存在 `RwLock` 中，写操作由热重载内核串行执行；每次成功应用都
-/// 会把版本号加一，前端据此实现乐观并发控制（版本不一致时返回 409）。
 pub struct Store<T> {
     path: PathBuf,
     state: RwLock<State<T>>,
@@ -55,7 +42,6 @@ pub struct Store<T> {
 struct State<T> {
     config: T,
     version: u64,
-    /// 最近一次「已应用」的配置文件修改时间，用于判断磁盘上是否出现了新改动。
     applied_mtime: Option<SystemTime>,
 }
 
@@ -76,7 +62,6 @@ impl<T: Persist> Store<T> {
         &self.path
     }
 
-    /// 读取当前配置快照。
     pub fn snapshot(&self) -> Snapshot<T> {
         let state = self.state.read().unwrap_or_else(|err| err.into_inner());
         Snapshot {
@@ -85,16 +70,11 @@ impl<T: Persist> Store<T> {
         }
     }
 
-    /// 在只读锁内访问配置。
-    ///
-    /// 用于「只需要少量字段」的查询：面板每 3 秒拉一次运行时数据，为了算下次
-    /// 运行时间就克隆整份业务配置（含所有任务路径）并不划算。
     pub fn with_config<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         let state = self.state.read().unwrap_or_else(|err| err.into_inner());
         f(&state.config)
     }
 
-    /// 读取当前配置版本号。
     pub fn version(&self) -> u64 {
         self.state
             .read()
@@ -102,9 +82,6 @@ impl<T: Persist> Store<T> {
             .version
     }
 
-    /// 持久化并切换到新配置，成功后返回新版本号。
-    ///
-    /// 写盘失败时不会修改内存中的配置，调用方可以继续使用旧配置运行。
     pub fn apply(&self, config: T) -> Result<u64> {
         config.persist(&self.path)?;
         let mtime = file_mtime(&self.path);
@@ -116,10 +93,6 @@ impl<T: Persist> Store<T> {
         Ok(state.version)
     }
 
-    /// 采用一份来自磁盘的配置：只更新内存与版本号，不回写文件。
-    ///
-    /// 用于「配置文件被外部编辑」与「手工重新加载」两种来源——文件内容已经是
-    /// 用户想要的形态，回写只会把注释与排版抹掉，还会顺带改动文件时间。
     pub fn adopt(&self, config: T) -> u64 {
         let mtime = file_mtime(&self.path);
 
@@ -130,7 +103,6 @@ impl<T: Persist> Store<T> {
         state.version
     }
 
-    /// 判断磁盘上的配置文件是否出现了尚未应用的改动。
     pub fn config_changed_on_disk(&self) -> bool {
         let current = file_mtime(&self.path);
         let applied = self
@@ -146,7 +118,6 @@ impl<T: Persist> Store<T> {
         }
     }
 
-    /// 把当前文件修改时间标记为已处理，避免同一份内容被反复重试。
     pub fn mark_seen(&self) {
         let mtime = file_mtime(&self.path);
         let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
@@ -154,10 +125,8 @@ impl<T: Persist> Store<T> {
     }
 }
 
-/// 业务配置存储（`config.yaml`）。
 pub type ConfigStore = Store<Config>;
 
-/// 面板配置存储（`web.yaml`）。
 pub type WebStore = Store<WebConfig>;
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
@@ -176,7 +145,6 @@ mod tests {
 
     use super::*;
 
-    /// 每个用例一个独立目录，避免并行执行时互相覆盖。
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "autofilm-store-{name}-{}",
@@ -196,14 +164,12 @@ mod tests {
         let business = ConfigStore::new(config_path.clone(), Config::default());
         let web = WebStore::new(web_path.clone(), WebConfig::default());
 
-        // 保存业务配置：只应写出 config.yaml，且版本号只推进自己。
         let business_version = business.apply(Config::default()).expect("business save");
         assert_eq!(business_version, 2);
         assert_eq!(web.version(), 1, "保存业务配置不应刷新面板配置版本");
         assert!(config_path.exists());
         assert!(!web_path.exists(), "保存业务配置不应创建 web.yaml");
 
-        // 保存面板配置：只应写出 web.yaml。
         let web_version = web
             .apply(WebConfig {
                 enable: true,

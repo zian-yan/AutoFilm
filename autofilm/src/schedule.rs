@@ -18,39 +18,24 @@ use crate::{
     task_log,
 };
 
-/// Alist2Strm 任务的模块名，同时用作面板接口的 `module` 参数。
 pub const MODULE_ALIST2STRM: &str = "alist2strm";
-/// Ani2Alist 任务的模块名。
 pub const MODULE_ANI2ALIST: &str = "ani2alist";
-/// LibraryPoster 任务的模块名。
 pub const MODULE_LIBRARY_POSTER: &str = "library_poster";
 
-/// 一次任务运行的未来类型。
-///
-/// 定时触发（调度器回调）与手动触发（面板按钮）共用同一个入口，因此这里把
-/// 签名单一化成「无返回值的可发送 future」，具体结果全部写进日志。
 pub type RunFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// 任务执行入口。
 pub type RunFn = Arc<dyn Fn() -> RunFuture + Send + Sync>;
 
-/// 从指定远端目录开始执行整棵子树的入口（仅 Alist2Strm 提供）。
 pub type RunDirFn = Arc<dyn Fn(String) -> RunFuture + Send + Sync>;
 
-/// 一个可在面板上手动触发的任务。
 #[derive(Clone)]
 pub struct RegisteredTask {
     pub module: &'static str,
     pub id: String,
     pub run: RunFn,
-    /// 可选的子树入口；存储浏览页的「运行任务」走这里。
     pub run_dir: Option<RunDirFn>,
 }
 
-/// 本次调度器构建出的全部可执行任务，键为 `模块:任务 ID`。
-///
-/// 每个任务的执行入口与调度器回调共享同一份闭包，因此「立即运行」与 cron
-/// 触发走的是完全相同的代码路径——包括任务级互斥闸门与日志。
 #[derive(Clone, Default)]
 pub struct RunRegistry {
     tasks: Arc<Mutex<HashMap<String, RegisteredTask>>>,
@@ -66,13 +51,11 @@ impl RunRegistry {
         tasks.insert(Self::key(task.module, &task.id), task);
     }
 
-    /// 取出指定任务的执行入口。
     pub fn get(&self, module: &str, id: &str) -> Option<RegisteredTask> {
         let tasks = self.tasks.lock().unwrap_or_else(|err| err.into_inner());
         tasks.get(&Self::key(module, id)).cloned()
     }
 
-    /// 取出某个模块下的全部任务。
     pub fn by_module(&self, module: &str) -> Vec<RegisteredTask> {
         let tasks = self.tasks.lock().unwrap_or_else(|err| err.into_inner());
         tasks
@@ -82,18 +65,12 @@ impl RunRegistry {
             .collect()
     }
 
-    /// 当前注册的全部任务键（`模块:任务 ID`），供热重载后清理陈旧缓存与闸门。
     pub fn keys(&self) -> Vec<String> {
         let tasks = self.tasks.lock().unwrap_or_else(|err| err.into_inner());
         tasks.keys().cloned().collect()
     }
 }
 
-/// 计算某个 cron 表达式在给定时区下的下次运行时间。
-///
-/// 解析参数与 `tokio-cron-scheduler` 内部保持一致（秒必填、日与周同时生效），
-/// 面板展示的时间因此与调度器实际触发时间一致；表达式非法时返回 `None`，
-/// 由校验阶段提示用户修正。
 pub fn next_run_at(cron: &str, tz: Tz) -> Option<DateTime<Tz>> {
     let schedule = CronParser::builder()
         .seconds(Seconds::Required)
@@ -105,15 +82,10 @@ pub fn next_run_at(cron: &str, tz: Tz) -> Option<DateTime<Tz>> {
     schedule.find_next_occurrence(&now, false).ok()
 }
 
-/// 当前正在运行的任务键集合（`模块:任务 ID`）。
 pub fn running_tasks() -> Vec<String> {
     utils::running_keys()
 }
 
-/// 给任务执行入口挂上任务日志 span。
-///
-/// 包装后的 `run` 同时交给 Registry（面板「立即运行」）和 cron Job（定时触发），
-/// 因此两种触发方式产生的 tracing 事件都会归到同一个任务的日志文件里。
 fn with_task_log(run: RunFn, key: String) -> RunFn {
     Arc::new(move || -> RunFuture {
         let future = run();
@@ -121,7 +93,6 @@ fn with_task_log(run: RunFn, key: String) -> RunFn {
     })
 }
 
-/// 给子树执行入口挂上同一个任务日志 span。
 fn with_task_log_dir(run: RunDirFn, key: String) -> RunDirFn {
     Arc::new(move |dir: String| -> RunFuture {
         let future = run(dir);
@@ -129,10 +100,6 @@ fn with_task_log_dir(run: RunDirFn, key: String) -> RunDirFn {
     })
 }
 
-/// 一次调度器构建的产物。
-///
-/// 除调度器本身外，还把「可手动触发的任务入口」与「已登录的 AList 客户端」
-/// 一并交给面板：前者用于立即运行，后者用于在编辑配置时浏览远端目录。
 pub struct Scheduled {
     pub scheduler: JobScheduler,
     pub scheduled_count: usize,
@@ -145,12 +112,10 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
     let registry = RunRegistry::default();
     let mut scheduled_count = 0usize;
 
-    // key是AList客户端ID，value是(Client, 服务器URL)二元组
     let alist_clients = utils::create_alist_clients(&config.alist).await;
     let media_server_clients = utils::create_media_server_clients(&config.media_servers);
 
     let mut alist2strm_scheduled_count = 0usize;
-    // 全局并发 / 下载 / 同步策略对所有同步任务共用，先克隆一份供每个 runner 持有。
     let alist2strm_settings = config.alist2strm.clone();
     for task in config.alist2strm_tasks {
         let task_id = task.id.clone();
@@ -202,8 +167,6 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
                             error!("任务失败: {task_id}（{err}）");
                         }
                         Ok(summary) => {
-                            // 面向人的汇总由 runner 负责（三段式中文行）；这里只保留
-                            // 排障需要的明细，默认 INFO 下不刷屏。
                             debug!(
                                task_id = %summary.task_id,
                                source_dir = %summary.source_dir,
@@ -237,7 +200,6 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
         };
         let run = with_task_log(run, task_log::task_key(MODULE_ALIST2STRM, &task_id));
 
-        // 存储浏览页触发的子树运行：复用同一个闸门与任务日志，避免和全量运行并发写。
         let run_dir: RunDirFn = {
             let runner = runner.clone();
             let guard = guard.clone();
@@ -462,8 +424,6 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
     );
     info!(scheduled_count, "全部子任务调度完成");
 
-    // 新注册表就绪后，清掉历史配置遗留的任务闸门与任务日志内存缓存。运行中
-    // 的旧任务闸门会保留，磁盘日志按保留天数清理，刚删掉的任务历史仍可回查。
     let active_keys = registry.keys();
     utils::prune_guards(&active_keys);
     task_log::prune(&active_keys);

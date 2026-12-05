@@ -1,15 +1,11 @@
-//! Data models for `/api/admin/driver/*`.
 
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Driver template map keyed by driver name.
 pub type DriverListResp = HashMap<String, Value>;
 
-/// Driver names returned by `/api/admin/driver/names`.
 pub type DriverNamesResp = Vec<String>;
 
-/// Driver template returned by `/api/admin/driver/info`.
 pub type DriverInfoResp = Value;
 
 #[cfg(test)]

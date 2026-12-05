@@ -10,7 +10,6 @@ use super::{
 };
 use crate::library_poster::RenderConfig;
 
-/// 生成右侧 iMessage 式多卡片堆叠、左侧标题的卡片风格。
 pub fn render(
     images: &[DynamicImage],
     title: &str,
@@ -40,7 +39,6 @@ pub fn render(
     let bottom_edge_y = height_f * 0.900;
     let pivot_step = width_f * 0.008;
 
-    // 根据实际素材数量使用 7/5/3/1 层，避免重复图片填满卡片堆。
     let layers = layers_for_count(images.len(), pivot_step);
     let rendered_layers = layers
         .iter()
@@ -118,7 +116,6 @@ fn layers_for_count(image_count: usize, pivot_step: f32) -> Vec<Layer> {
     let side_count_f = side_count.max(1) as f32;
     let mut layers = Vec::with_capacity(visible_count);
 
-    // 先从最外侧绘制到内侧，最后绘制中央主卡。
     for distance in (1..=side_count).rev() {
         let distance_f = distance as f32;
         let progress = distance_f / side_count_f;
@@ -195,7 +192,6 @@ struct AlphaBounds {
     right: u32,
 }
 
-/// 使用所有卡片的真实可见边界计算视觉中心，避免透明旋转画布影响定位。
 fn visible_center_x(layers: &[RenderedLayer]) -> f32 {
     let bounds = layers.iter().filter_map(|layer| {
         alpha_bounds(&layer.card.image).map(|bounds| {
@@ -231,7 +227,6 @@ fn alpha_bounds(image: &RgbaImage) -> Option<AlphaBounds> {
     found.then_some(AlphaBounds { left, right })
 }
 
-/// 以卡片底部中央为共同轴心旋转，让扇形顶部展开而底部保持收束。
 fn rotate_around_bottom_anchor(card: &RgbaImage, angle: f32) -> AnchoredCard {
     if angle == 0.0 {
         return AnchoredCard {
