@@ -1946,6 +1946,13 @@ function renderBrowserRows() {
     st.scrollTop = view.scroller.scrollTop;
   }
 
+  // 可视区高度与滚动位置必须在清空 tbody 之前读取：清空后容器会瞬间塌陷，
+  // 浏览器随即把 scrollTop 夹回 0、clientHeight 也只剩表头高度，
+  // 后续重渲染就会一直按顶部计算窗口（表现为列表无法向下滚动）。
+  const viewport = view.scroller.clientHeight || 480;
+  const scrollTop = view.scroller.scrollTop || 0;
+  st.scrollTop = scrollTop;
+
   view.tbody.textContent = '';
   if (!hasStorages) {
     view.tbody.appendChild(
@@ -1969,7 +1976,7 @@ function renderBrowserRows() {
     );
     return;
   }
-  renderBrowserWindow(view, matched);
+  renderBrowserWindow(view, matched, scrollTop, viewport);
 }
 
 // —— 窗口化渲染：只画可视区 ± overscan 的行，5000 项目录也不卡主线程 ——
@@ -2045,17 +2052,12 @@ function browserSpacerRow(height) {
   return row;
 }
 
-function renderBrowserWindow(view, rows) {
+function renderBrowserWindow(view, rows, scrollTop, viewport) {
   const st = browserState;
   const rowHeight = browserRowHeight();
-  const viewport = view.scroller.clientHeight || 480;
   const maxScroll = Math.max(0, rows.length * rowHeight - viewport);
-  let scrollTop = Math.max(0, st.scrollTop);
-  if (scrollTop > maxScroll) {
-    scrollTop = maxScroll;
-    st.scrollTop = maxScroll;
-  }
-  const first = Math.max(0, Math.floor(scrollTop / rowHeight) - BROWSER_OVERSCAN);
+  const top = Math.min(Math.max(0, scrollTop || 0), maxScroll);
+  const first = Math.max(0, Math.floor(top / rowHeight) - BROWSER_OVERSCAN);
   const visible = Math.ceil(viewport / rowHeight) + BROWSER_OVERSCAN * 2;
   const last = Math.min(rows.length, first + visible);
 
@@ -2067,6 +2069,12 @@ function renderBrowserWindow(view, rows) {
   if (last < rows.length) fragment.appendChild(browserSpacerRow((rows.length - last) * rowHeight));
 
   view.tbody.replaceChildren(fragment);
+  // 重建 DOM 期间浏览器可能把滚动位置夹到 0（内容短暂变矮/变高），
+  // 这里显式恢复到本次渲染依据的位置，保证滚动不再回弹到顶部。
+  if (Math.abs(view.scroller.scrollTop - top) > 0.5) {
+    view.scroller.scrollTop = top;
+  }
+  st.scrollTop = view.scroller.scrollTop;
   view.windowRows = rows.length;
   measureBrowserRowHeight(view);
 }
