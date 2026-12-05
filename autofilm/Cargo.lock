@@ -201,7 +201,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "autofilm"
-version = "3.6.1"
+version = "3.6.2"
 dependencies = [
  "ab_glyph",
  "alist-client-rs",
@@ -211,6 +211,7 @@ dependencies = [
  "clap",
  "croner",
  "filetime",
+ "flate2",
  "futures-util",
  "iana-time-zone",
  "image",
@@ -219,6 +220,7 @@ dependencies = [
  "rand 0.10.3",
  "regex",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml",
