@@ -11,6 +11,7 @@ use std::{
 use alist::{Client, models::fs::FsListReq};
 use serde_json::{Map, Value, json};
 
+use super::fields;
 use crate::{
     admin::{
         AdminContext, alist_path,
@@ -19,8 +20,6 @@ use crate::{
     },
     schedule::MODULE_ALIST2STRM,
 };
-
-use super::fields;
 
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(10);
 

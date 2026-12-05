@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde_json::json;
 use tracing::info;
 
+use super::fields;
 use crate::{
     admin::{
         AdminContext,
@@ -15,8 +16,6 @@ use crate::{
     },
     schedule::RegisteredTask,
 };
-
-use super::fields;
 
 const MAX_MODULE_LEN: usize = 64;
 const MAX_TASK_ID_LEN: usize = 256;

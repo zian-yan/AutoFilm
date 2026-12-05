@@ -3,12 +3,11 @@
 use serde_json::{Value, json};
 use tracing::info;
 
+use super::security::{cleared_cookie, is_https, session_cookie};
 use crate::admin::{
     AdminContext, auth,
     http::{Request, Response},
 };
-
-use super::security::{cleared_cookie, is_https, session_cookie};
 
 pub(super) fn login_handler(ctx: &AdminContext, request: &Request) -> Response {
     let auth = ctx.auth();
