@@ -11,6 +11,8 @@
 autofilm/config/config.yaml
 autofilm/config/config.old.yaml
 autofilm/config/web.yaml
+autofilm/config/plugins.yaml
+autofilm/config/plugins.yaml.bak
 # 由面板自动生成，内含媒体服务器 API Key；示例见 autofilm/config/mediawarp.example.yaml
 autofilm/config/mediawarp.yaml
 # 面板登录会话（等同凭据）：不允许进仓库

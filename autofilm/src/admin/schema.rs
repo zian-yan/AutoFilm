@@ -345,6 +345,17 @@ pub fn schema() -> Value {
                         ]
                     }
                 ]
+            },
+            {
+                "key": "plugins",
+                "title": "插件",
+                "subtitle": "按需触发的批量工具，只处理已经生成好的文件；插件配置独立保存在 plugins.yaml，不影响业务任务与调度",
+                "item_label": "插件",
+                "single": true,
+                "addable": false,
+                "removable": false,
+                "widget": "plugins",
+                "virtual": true
             }
         ],
         "web_section": {
@@ -439,5 +450,24 @@ mod tests {
             section["fields"].as_array().is_none(),
             "浏览页没有表单字段，不应进入单值/列表渲染分支"
         );
+    }
+
+    #[test]
+    fn plugins_section_is_a_virtual_widget() {
+        let schema = schema();
+        let sections = schema["sections"].as_array().expect("sections");
+        let section = sections
+            .iter()
+            .find(|section| section["key"] == "plugins")
+            .expect("缺少插件分区");
+
+        assert_eq!(section["widget"], "plugins");
+        assert_eq!(
+            section["virtual"], true,
+            "插件配置独立保存在 plugins.yaml，不应进入业务配置读写"
+        );
+        assert_eq!(section["single"], true);
+        assert_eq!(section["addable"], false);
+        assert_eq!(section["removable"], false);
     }
 }

@@ -32,6 +32,7 @@ use tracing::{error, info, warn};
 use crate::{
     config::{Config, ValidationIssue},
     mediawarp::Supervisor,
+    plugin::{self, PluginsConfig},
     schedule,
     web_config::WebConfig,
 };
@@ -105,6 +106,10 @@ pub struct RuntimeStatus {
 pub struct AdminContext {
     pub store: Arc<ConfigStore>,
     pub web_store: Arc<WebStore>,
+    /// 插件配置（plugins.yaml），与业务配置、面板配置互相独立。
+    pub plugins: Arc<Store<PluginsConfig>>,
+    /// 插件运行状态：同一时间只允许一个插件任务，报告保留最近一次。
+    pub plugin_runtime: Arc<Mutex<plugin::RuntimeState>>,
     pub web: Mutex<Option<WebHandle>>,
     pub mediawarp: Arc<Supervisor>,
     pub guard: auth::LoginGuard,
@@ -313,6 +318,21 @@ impl Runtime {
 
         let store = Arc::new(ConfigStore::new(config_path.clone(), config));
         let web_store = Arc::new(WebStore::new(web_config_path.clone(), web_config.clone()));
+
+        let plugins_path = plugin::default_path(&config_path);
+        let plugins_config = match PluginsConfig::load(&plugins_path) {
+            Ok(config) => config,
+            Err(err) => {
+                warn!(
+                    path = %plugins_path.display(),
+                    error = %err,
+                    "插件配置读取失败，将使用内置默认值"
+                );
+                PluginsConfig::default()
+            }
+        };
+        let plugins = Arc::new(Store::new(plugins_path, plugins_config));
+
         let (command_tx, command_rx) = mpsc::channel::<AdminCommand>(16);
 
         let mediawarp_base = config_path
@@ -335,6 +355,8 @@ impl Runtime {
         let ctx = Arc::new(AdminContext {
             store,
             web_store,
+            plugins,
+            plugin_runtime: Arc::new(Mutex::new(plugin::RuntimeState::default())),
             web: Mutex::new(None),
             mediawarp: mediawarp.clone(),
             guard: auth::LoginGuard::default(),
@@ -1112,6 +1134,11 @@ alist2strm_tasks:
         Arc::new(AdminContext {
             store: Arc::new(ConfigStore::new(dir.join("config.yaml"), config)),
             web_store: Arc::new(WebStore::new(dir.join("web.yaml"), WebConfig::default())),
+            plugins: Arc::new(Store::new(
+                dir.join("plugins.yaml"),
+                PluginsConfig::default(),
+            )),
+            plugin_runtime: Arc::new(Mutex::new(plugin::RuntimeState::default())),
             web: Mutex::new(None),
             mediawarp: Arc::new(Supervisor::new(dir.to_path_buf())),
             guard: auth::LoginGuard::default(),

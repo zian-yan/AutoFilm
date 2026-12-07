@@ -1,0 +1,20 @@
+# AutoFilm 插件配置示例（plugins.yaml）
+#
+# 与管理面板的 web.yaml、业务配置 config.yaml 完全独立：本文件只保存插件自身的
+# 设置，由管理面板「插件」页保存。复制为 plugins.yaml 后按需修改；本文件允许为空，
+# 缺省值等价于下面的内容。
+
+# Strm 地址切换插件
+strm_url_switch:
+  # 切换方向：
+  #   lan    = 公网地址 → 局域网地址（默认）
+  #   public = 局域网地址 → 公网地址
+  direction: lan
+  # 公网地址与局域网地址的映射规则，按顺序匹配，先命中先替换。
+  # 只填地址前缀，不要带查询串；改写时会保留原 URL 的路径与 ?sign= 参数。
+  # 规则可以有多条（例如多个 AList 服务器），同一侧的源地址不能重复。
+  rules:
+    - public_url: https://pan.example.com
+      lan_url: http://192.168.1.10:5244
+  # 文件处理并发数（1-32）。
+  concurrency: 4

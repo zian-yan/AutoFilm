@@ -5,6 +5,7 @@
 //! - [`tasks`]：任务触发与任务日志
 //! - [`storage`]：存储浏览与按目录运行
 //! - [`mediawarp`]：MediaWarp 托管页
+//! - [`plugins`]：插件管理、试运行与运行
 //! - [`security`]：HTTPS 判定与 Cookie 构建
 //! - [`fields`]：请求体字段读取
 
@@ -12,6 +13,7 @@ mod auth;
 mod config;
 mod fields;
 mod mediawarp;
+mod plugins;
 mod security;
 mod storage;
 mod tasks;
@@ -138,6 +140,11 @@ pub fn dispatch(ctx: &AdminContext, request: &Request) -> Response {
         ("POST", "/api/mediawarp/log") => mediawarp::log_handler(ctx, request),
         ("POST", "/api/mediawarp/restart") => mediawarp::restart_handler(ctx),
         ("POST", "/api/mediawarp/import") => mediawarp::import_handler(ctx),
+        ("GET", "/api/plugins") => plugins::plugins_handler(ctx),
+        ("GET", "/api/plugins/runtime") => plugins::runtime_handler(ctx),
+        ("PUT", "/api/plugins/strm-url-switch") => plugins::save_handler(ctx, request),
+        ("POST", "/api/plugins/strm-url-switch/preview") => plugins::preview_handler(ctx, request),
+        ("POST", "/api/plugins/strm-url-switch/run") => plugins::run_handler(ctx, request),
         (_, path) if path.starts_with("/api/") => {
             Response::json(404, &json!({ "message": "未知接口" }))
         }

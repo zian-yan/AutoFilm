@@ -32,6 +32,49 @@ const state = {
   pollKick: null,
 };
 
+const PLUGIN_POLL_INTERVAL = 1200;
+const PLUGIN_LOG_PAGE_SIZE = 20;
+const PLUGIN_DIRECTIONS = {
+  lan: '公网 → 局域网',
+  public: '局域网 → 公网',
+};
+
+// 插件页的一级入口：新增插件时在此登记，即可获得独立详情页。
+const PLUGIN_CATALOG = [
+  {
+    id: 'strm-url-switch',
+    title: 'Strm 地址切换',
+    summary: '批量改写已生成的 .strm 文件地址，在公网域名与内部局域网地址之间切换',
+    icon: 'refresh',
+    pages: [
+      { key: 'config', label: '配置与任务' },
+      { key: 'result', label: '最近一次结果' },
+    ],
+  },
+];
+
+const pluginState = {
+  loaded: false,
+  loading: false,
+  saving: false,
+  version: 0,
+  config: null,
+  savedConfig: '',
+  tasks: [],
+  selected: new Set(),
+  runtime: {},
+  pollTimer: null,
+  busy: false,
+  error: '',
+  view: 'list',
+  pluginId: '',
+  page: 'config',
+};
+
+function findPlugin(id) {
+  return PLUGIN_CATALOG.find((plugin) => plugin.id === id) || null;
+}
+
 
 const byId = (id) => document.getElementById(id);
 
@@ -104,6 +147,7 @@ const ICON_PATHS = {
   close: ['M6 6l12 12', 'M18 6 6 18'],
   copy: ['M9.5 9.5h9v9h-9z', 'M5.5 15.5v-9h9'],
   logout: ['M14 4.5H5.5v15H14', 'M11.5 12h9', 'M17.5 8.5 21 12l-3.5 3.5'],
+  back: ['M15 5l-7 7 7 7', 'M8 12h12'],
 };
 
 function icon(name, extraClass) {
@@ -457,6 +501,50 @@ async function requestMediaWarpLog(source, externalSignal) {
 }
 
 
+async function requestPlugins() {
+  const response = await fetch('/api/plugins', {
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+  });
+  if (redirectIfUnauthorized(response)) throw new Error('登录状态已失效，正在跳转到登录页…');
+  if (!response.ok) throw new Error(`加载插件配置失败（HTTP ${response.status}）`);
+  return response.json();
+}
+
+async function requestPluginRuntime() {
+  const response = await fetch('/api/plugins/runtime', {
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+  });
+  if (redirectIfUnauthorized(response)) throw new Error('登录状态已失效，正在跳转到登录页…');
+  if (!response.ok) throw new Error(`读取插件运行状态失败（HTTP ${response.status}）`);
+  return response.json();
+}
+
+async function requestPluginSave(payload) {
+  const response = await fetch('/api/plugins/strm-url-switch', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
+    body: JSON.stringify(payload),
+  });
+  if (redirectIfUnauthorized(response)) return { response, data: {} };
+  const data = await response.json().catch(() => ({}));
+  return { response, data };
+}
+
+async function requestPluginAction(action, taskIds) {
+  const response = await fetch(`/api/plugins/strm-url-switch/${action}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
+    body: JSON.stringify({ task_ids: taskIds }),
+    cache: 'no-store',
+  });
+  if (redirectIfUnauthorized(response)) return { response, data: {} };
+  const data = await response.json().catch(() => ({}));
+  return { response, data };
+}
+
+
 function applyState(data) {
   state.app = data.app || {};
   state.schema = data.schema;
@@ -553,6 +641,10 @@ let refToneMap = new Map();
 
 function render() {
   if (!state.schema) return;
+  if (state.active !== 'plugins') {
+    stopPluginPolling();
+    closePluginLog();
+  }
   closeBrowserPathMenu();
   refToneMap.clear();
   const content = byId('content');
@@ -577,6 +669,8 @@ function renderSection(container, section, heading) {
     renderMediaWarpSection(container, section, heading);
   } else if (section.widget === 'browser') {
     renderBrowserSection(container, section, heading);
+  } else if (section.widget === 'plugins') {
+    renderPluginsSection(container, section, heading);
   } else if (section.single) {
     renderSingleSection(container, section, heading);
   } else {
@@ -1170,6 +1264,1026 @@ const browserState = {
   scrollTop: 0,
   fromCache: false,
 };
+
+function normalizePluginConfig(config) {
+  const next = config && typeof config === 'object' ? config : {};
+  next.direction = next.direction === 'public' ? 'public' : 'lan';
+  const concurrency = Number(next.concurrency);
+  next.concurrency = Number.isFinite(concurrency) && concurrency > 0 ? Math.round(concurrency) : 4;
+  next.rules = Array.isArray(next.rules)
+    ? next.rules.map((rule) => ({
+        public_url: String((rule && rule.public_url) || ''),
+        lan_url: String((rule && rule.lan_url) || ''),
+      }))
+    : [];
+  return next;
+}
+
+function pluginConfigPayload() {
+  const config = pluginState.config || {};
+  return {
+    direction: config.direction === 'public' ? 'public' : 'lan',
+    concurrency: Number(config.concurrency) || 0,
+    rules: (config.rules || []).map((rule) => ({
+      public_url: String(rule.public_url || '').trim(),
+      lan_url: String(rule.lan_url || '').trim(),
+    })),
+  };
+}
+
+function pluginDirty() {
+  return pluginState.loaded && JSON.stringify(pluginConfigPayload()) !== pluginState.savedConfig;
+}
+
+function validatePluginPayload(payload) {
+  if (!payload.rules.length) return '请至少添加一条映射规则';
+  for (let i = 0; i < payload.rules.length; i += 1) {
+    const rule = payload.rules[i];
+    if (!rule.public_url || !rule.lan_url) {
+      return `第 ${i + 1} 条规则需要同时填写公网地址与局域网地址`;
+    }
+    if (!/^https?:\/\/\S+$/i.test(rule.public_url) || !/^https?:\/\/\S+$/i.test(rule.lan_url)) {
+      return `第 ${i + 1} 条规则的地址需以 http:// 或 https:// 开头`;
+    }
+  }
+  if (!(payload.concurrency >= 1 && payload.concurrency <= 32)) {
+    return '并发数需在 1-32 之间';
+  }
+  return '';
+}
+
+async function loadPlugins() {
+  if (pluginState.loading) return;
+  pluginState.loading = true;
+  pluginState.error = '';
+  try {
+    const data = await requestPlugins();
+    pluginState.version = data.version || 0;
+    pluginState.config = normalizePluginConfig(data.config);
+    pluginState.savedConfig = JSON.stringify(pluginConfigPayload());
+    pluginState.tasks = Array.isArray(data.task_options) ? data.task_options : [];
+    pluginState.runtime = data.runtime || {};
+    pluginState.loaded = true;
+    if (pluginState.view === 'detail' && !findPlugin(pluginState.pluginId)) {
+      pluginState.view = 'list';
+      pluginState.pluginId = '';
+      pluginState.page = 'config';
+    }
+    syncPluginSelectionWithTasks();
+    if (pluginState.runtime.running) startPluginPolling();
+  } catch (err) {
+    pluginState.error = err.message;
+    pluginState.loaded = false;
+  } finally {
+    pluginState.loading = false;
+  }
+  if (state.active === 'plugins') renderPluginPage();
+}
+
+function renderPluginPage(resetScroll = false) {
+  const top = resetScroll ? 0 : window.scrollY;
+  render();
+  // 插件页的操作会频繁重渲染；取消入场动画，避免卡片配合毛玻璃背景产生虚化闪动。
+  for (const node of document.querySelectorAll(REVEAL_SELECTOR)) {
+    node.classList.remove('reveal', 'is-in');
+    node.style.removeProperty('--reveal-delay');
+  }
+  window.scrollTo({ top });
+}
+
+function syncPluginSelectionWithTasks() {
+  const ids = new Set(pluginState.tasks.map((task) => task.id));
+  for (const id of Array.from(pluginState.selected)) {
+    if (!ids.has(id)) pluginState.selected.delete(id);
+  }
+}
+
+function pluginTaskState(task) {
+  if (task.state === 'ready') return { label: '目录就绪', tone: 'ok' };
+  if (task.state === 'not_dir') return { label: '不是目录', tone: 'danger' };
+  return { label: '目录不存在', tone: 'warn' };
+}
+
+function pluginStat(label, value, tone) {
+  const box = element('div', `plugin-stat${tone ? ` is-${tone}` : ''}`);
+  box.appendChild(element('span', 'plugin-stat-value', String(value == null ? 0 : value)));
+  box.appendChild(element('span', 'plugin-stat-label', label));
+  return box;
+}
+
+function renderPluginsSection(container, section, heading) {
+  if (!pluginState.loaded || pluginState.error) {
+    const card = element('section', 'card');
+    const actions = element('div', 'card-actions');
+    if (pluginState.error) {
+      actions.appendChild(
+        button('btn btn-ghost btn-small', '重新加载', 'refresh', () => {
+          pluginState.error = '';
+          loadPlugins();
+        }),
+      );
+    }
+    card.appendChild(cardHead(heading || '插件', '插件需要单独加载配置与任务目录', actions));
+    const body = element('div', 'card-body padded');
+    body.appendChild(
+      element(
+        'p',
+        'plugin-empty',
+        pluginState.loading
+          ? '正在读取插件配置…'
+          : pluginState.error || '插件配置尚未加载。',
+      ),
+    );
+    card.appendChild(body);
+    container.appendChild(card);
+    if (!pluginState.loaded && !pluginState.loading && !pluginState.error) loadPlugins();
+    return;
+  }
+
+  if (pluginState.view !== 'detail' || !findPlugin(pluginState.pluginId)) {
+    renderPluginCatalog(container, heading);
+    return;
+  }
+  renderPluginDetail(container, findPlugin(pluginState.pluginId));
+}
+
+function pluginStatusInfo() {
+  const runtime = pluginState.runtime || {};
+  if (runtime.running) {
+    return {
+      tone: 'warn',
+      text: runtime.mode === 'preview' ? '预览中…' : '运行中…',
+    };
+  }
+  if (runtime.last) return { tone: 'ok', text: '有最近结果' };
+  return { tone: '', text: '就绪' };
+}
+
+function pluginStatusPill(id) {
+  const info = pluginStatusInfo();
+  const pill = element(
+    'span',
+    `pill${info.tone ? ` pill-${info.tone}` : ''}`,
+    info.text,
+  );
+  if (id) pill.id = id;
+  return pill;
+}
+
+function renderPluginCatalog(container, heading) {
+  const wrapper = element('section', 'card plugin-card plugin-catalog-card');
+  const actions = element('div', 'card-actions');
+  actions.appendChild(pluginStatusPill());
+  wrapper.appendChild(
+    cardHead(
+      heading || '插件',
+      '每个插件拥有独立入口；进入后可分别在配置页与结果页查看和操作。',
+      actions,
+    ),
+  );
+
+  const body = element('div', 'card-body padded plugin-body');
+  const list = element('div', 'plugin-catalog');
+  for (const plugin of PLUGIN_CATALOG) {
+    const entry = element('button', 'plugin-entry');
+    entry.type = 'button';
+
+    const mark = element('span', 'plugin-entry-icon');
+    mark.appendChild(icon(plugin.icon));
+    entry.appendChild(mark);
+
+    const main = element('span', 'plugin-entry-main');
+    main.appendChild(element('span', 'plugin-entry-title', plugin.title));
+    main.appendChild(element('span', 'plugin-entry-summary', plugin.summary));
+    entry.appendChild(main);
+
+    const info = pluginStatusInfo();
+    entry.appendChild(
+      element('span', `pill${info.tone ? ` pill-${info.tone}` : ''}`, info.text),
+    );
+    entry.appendChild(icon('chevron', 'icon-sm plugin-entry-arrow'));
+    entry.addEventListener('click', () => openPlugin(plugin.id));
+    list.appendChild(entry);
+  }
+  body.appendChild(list);
+  body.appendChild(
+    element(
+      'p',
+      'plugin-hint',
+      '插件只在面板中手动触发；运行范围与任务目录由各插件在自己的页面内选择。',
+    ),
+  );
+  wrapper.appendChild(body);
+  container.appendChild(wrapper);
+}
+
+function openPlugin(id) {
+  closePluginLog();
+  pluginState.view = 'detail';
+  pluginState.pluginId = id;
+  pluginState.page = 'config';
+  renderPluginPage(true);
+}
+
+function backToPluginCatalog() {
+  closePluginLog();
+  pluginState.view = 'list';
+  pluginState.pluginId = '';
+  pluginState.page = 'config';
+  renderPluginPage(true);
+}
+
+function switchPluginPage(page) {
+  if (!findPlugin(pluginState.pluginId) || pluginState.page === page) return;
+  closePluginLog();
+  pluginState.page = page;
+  renderPluginPage(true);
+}
+
+function renderPluginDetailNav(plugin) {
+  const nav = element('div', 'plugin-detail-nav');
+
+  const crumbs = element('div', 'plugin-crumbs');
+  crumbs.appendChild(button('btn btn-ghost btn-small', '插件列表', 'back', backToPluginCatalog));
+  crumbs.appendChild(element('span', 'plugin-crumb-sep', '/'));
+  crumbs.appendChild(element('span', 'plugin-crumb-current', plugin.title));
+  nav.appendChild(crumbs);
+
+  const pages = element('div', 'segmented segmented-sm plugin-pages');
+  pages.setAttribute('role', 'group');
+  pages.setAttribute('aria-label', '插件页面');
+  for (const page of plugin.pages) {
+    const current = pluginState.page === page.key;
+    const tab = element('button', `segmented-item${current ? ' is-active' : ''}`, page.label);
+    tab.type = 'button';
+    tab.setAttribute('aria-pressed', current ? 'true' : 'false');
+    tab.addEventListener('click', () => switchPluginPage(page.key));
+    pages.appendChild(tab);
+  }
+  nav.appendChild(pages);
+  return nav;
+}
+
+function renderPluginResultPage() {
+  const section = element('div', 'plugin-section plugin-result');
+  const head = element('div', 'plugin-result-head');
+  head.appendChild(element('h4', null, '最近一次结果'));
+  const logBtn = button('btn btn-ghost btn-small', null, 'file-text', () => openPluginChangeLog());
+  logBtn.id = 'plugin-log-open';
+  logBtn.appendChild(element('span', null, '已改写的文件'));
+  head.appendChild(logBtn);
+  section.appendChild(head);
+
+  const host = element('div');
+  host.id = 'plugin-result-body';
+  section.appendChild(host);
+  return section;
+}
+
+function renderPluginDetail(container, plugin) {
+  const wrapper = element('section', 'card plugin-card');
+  const actions = element('div', 'card-actions');
+  actions.appendChild(pluginStatusPill('plugin-status'));
+
+  const saveBtn = button('btn btn-ghost btn-small', '保存配置', 'save', () => savePluginConfig());
+  saveBtn.id = 'plugin-save';
+  actions.appendChild(saveBtn);
+
+  const previewBtn = button('btn btn-ghost btn-small', '预览', 'search', () => triggerPlugin('preview'));
+  previewBtn.id = 'plugin-preview';
+  actions.appendChild(previewBtn);
+
+  const runBtn = button('btn btn-primary btn-small', '运行插件', 'play', () => triggerPlugin('run'));
+  runBtn.id = 'plugin-run';
+  actions.appendChild(runBtn);
+
+  wrapper.appendChild(cardHead(plugin.title, plugin.summary, actions));
+
+  const body = element('div', 'card-body padded plugin-body');
+  body.appendChild(renderPluginDetailNav(plugin));
+  if (pluginState.page === 'result') {
+    body.appendChild(renderPluginResultPage());
+  } else {
+    body.appendChild(renderPluginConfigBlock());
+    body.appendChild(renderPluginTaskBlock());
+    body.appendChild(renderPluginHint());
+  }
+  wrapper.appendChild(body);
+  container.appendChild(wrapper);
+
+  renderPluginReport();
+  syncPluginActions();
+}
+
+function renderPluginConfigBlock() {
+  const config = pluginState.config;
+  const block = element('div', 'plugin-section');
+  const head = element('div', 'plugin-section-head');
+  head.appendChild(element('h4', null, '地址切换配置'));
+  head.appendChild(
+    element(
+      'p',
+      null,
+      '规则行从左到右依次是来源地址与目标地址，方向选择决定哪一侧作为来源；规则按顺序匹配，先命中先替换。',
+    ),
+  );
+  block.appendChild(head);
+
+  const grid = element('div', 'plugin-config-grid');
+
+  const directionField = element('div', 'field');
+  directionField.appendChild(element('span', 'field-label', '切换方向'));
+  const seg = element('div', 'segmented plugin-segmented');
+  for (const value of ['lan', 'public']) {
+    const current = config.direction === value;
+    const item = element(
+      'button',
+      `segmented-item${current ? ' is-active' : ''}`,
+      PLUGIN_DIRECTIONS[value],
+    );
+    item.type = 'button';
+    item.setAttribute('aria-pressed', current ? 'true' : 'false');
+    item.addEventListener('click', () => {
+      if (config.direction === value) return;
+      config.direction = value;
+      renderPluginPage();
+    });
+    seg.appendChild(item);
+  }
+  directionField.appendChild(seg);
+  directionField.appendChild(
+    element(
+      'span',
+      'field-help',
+      config.direction === 'public'
+        ? '把文件里的局域网地址替换为规则中的公网地址'
+        : '把文件里的公网地址替换为规则中的局域网地址',
+    ),
+  );
+  grid.appendChild(directionField);
+
+  const concurrencyField = element('div', 'field');
+  concurrencyField.appendChild(element('span', 'field-label', '处理并发数'));
+  const concurrency = document.createElement('input');
+  concurrency.className = 'input';
+  concurrency.type = 'number';
+  concurrency.min = '1';
+  concurrency.max = '32';
+  concurrency.step = '1';
+  concurrency.value = String(config.concurrency);
+  concurrency.addEventListener('input', () => {
+    config.concurrency = Number(concurrency.value) || 0;
+    syncPluginActions();
+  });
+  concurrencyField.appendChild(concurrency);
+  concurrencyField.appendChild(
+    element('span', 'field-help', '同时处理的 .strm 文件数量，目录较大时可适当调高（上限 32）'),
+  );
+  grid.appendChild(concurrencyField);
+  block.appendChild(grid);
+
+  const publicFirst = config.direction !== 'public';
+  const sourceRule = publicFirst
+    ? { key: 'public_url', label: '公网地址', placeholder: 'https://pan.example.com' }
+    : { key: 'lan_url', label: '局域网地址', placeholder: 'http://192.168.1.10:5244' };
+  const targetRule = publicFirst
+    ? { key: 'lan_url', label: '局域网地址', placeholder: 'http://192.168.1.10:5244' }
+    : { key: 'public_url', label: '公网地址', placeholder: 'https://pan.example.com' };
+
+  const rules = element('div', 'plugin-rules');
+  if (!config.rules.length) {
+    rules.appendChild(
+      element(
+        'p',
+        'plugin-empty',
+        `尚未配置映射规则。至少添加一条「${sourceRule.label} → ${targetRule.label}」才能运行。`,
+      ),
+    );
+  }
+  config.rules.forEach((rule, index) => {
+    const row = element('div', 'plugin-rule');
+    row.appendChild(
+      pluginRuleInput(
+        rule,
+        sourceRule.key,
+        `${sourceRule.label}（规则 ${index + 1}）`,
+        sourceRule.placeholder,
+      ),
+    );
+    const arrow = element('span', 'plugin-rule-arrow');
+    arrow.appendChild(icon('chevron', 'icon-sm'));
+    arrow.setAttribute('aria-hidden', 'true');
+    row.appendChild(arrow);
+    row.appendChild(
+      pluginRuleInput(
+        rule,
+        targetRule.key,
+        `${targetRule.label}（规则 ${index + 1}）`,
+        targetRule.placeholder,
+      ),
+    );
+    row.appendChild(
+      iconButton('plugin-rule-remove', 'trash', '删除这条规则', () => {
+        config.rules.splice(index, 1);
+        renderPluginPage();
+      }),
+    );
+    rules.appendChild(row);
+  });
+  block.appendChild(rules);
+
+  const add = button('btn btn-ghost btn-small plugin-rule-add', '添加映射规则', 'plus', () => {
+    config.rules.push({ public_url: '', lan_url: '' });
+    renderPluginPage();
+  });
+  block.appendChild(add);
+  return block;
+}
+
+function pluginRuleInput(rule, key, label, placeholder) {
+  const field = element('label', 'field plugin-rule-field');
+  field.appendChild(element('span', 'field-label', label));
+  const input = document.createElement('input');
+  input.className = 'input';
+  input.type = 'text';
+  input.placeholder = placeholder;
+  input.value = rule[key] || '';
+  input.spellcheck = false;
+  input.addEventListener('input', () => {
+    rule[key] = input.value;
+    syncPluginActions();
+  });
+  field.appendChild(input);
+  return field;
+}
+
+function renderPluginTaskBlock() {
+  const block = element('div', 'plugin-section');
+  const head = element('div', 'plugin-section-head plugin-task-head');
+  head.appendChild(element('h4', null, '选择任务目录'));
+  const toolbar = element('div', 'plugin-task-toolbar');
+  const count = element('span', 'plugin-count');
+  count.id = 'plugin-task-count';
+  toolbar.appendChild(count);
+  toolbar.appendChild(
+    button('btn btn-ghost btn-small', '全选', 'check', () => {
+      for (const task of pluginState.tasks) pluginState.selected.add(task.id);
+      renderPluginPage();
+    }),
+  );
+  toolbar.appendChild(
+    button('btn btn-ghost btn-small', '清空', 'close', () => {
+      pluginState.selected.clear();
+      renderPluginPage();
+    }),
+  );
+  head.appendChild(toolbar);
+  block.appendChild(head);
+  block.appendChild(
+    element(
+      'p',
+      'plugin-section-sub',
+      '列表来自已保存的「Strm 任务」输出目录：路径与任务一一对应，选中几个任务就处理几个目录。目录当前不存在时会标注，运行时跳过并计入失败。',
+    ),
+  );
+
+  const list = element('div', 'plugin-tasks');
+  if (!pluginState.tasks.length) {
+    list.appendChild(
+      element('p', 'plugin-empty', '还没有 Strm 任务。请先在「Strm 任务」页添加任务并保存。'),
+    );
+  }
+  for (const task of pluginState.tasks) {
+    const checked = pluginState.selected.has(task.id);
+    const row = element('label', `plugin-task${checked ? ' is-selected' : ''}`);
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = checked;
+    box.addEventListener('change', () => {
+      if (box.checked) pluginState.selected.add(task.id);
+      else pluginState.selected.delete(task.id);
+      row.classList.toggle('is-selected', box.checked);
+      syncPluginTaskCount();
+      syncPluginActions();
+    });
+    row.appendChild(box);
+
+    const main = element('span', 'plugin-task-main');
+    main.appendChild(element('span', 'plugin-task-name', task.id));
+    main.appendChild(element('code', 'plugin-task-path', task.target_dir));
+    row.appendChild(main);
+
+    const state = pluginTaskState(task);
+    row.appendChild(element('span', `pill pill-${state.tone}`, state.label));
+    list.appendChild(row);
+  }
+  block.appendChild(list);
+  return block;
+}
+
+function renderPluginHint() {
+  const hint = element('p', 'plugin-hint');
+  hint.id = 'plugin-hint';
+  return hint;
+}
+
+function pluginChangeRecords(last) {
+  if (!last) return [];
+  const source = Array.isArray(last.changes) && last.changes.length ? last.changes : last.samples;
+  return Array.isArray(source) ? source : [];
+}
+
+function syncPluginResultActions() {
+  const btn = byId('plugin-log-open');
+  if (!btn) return;
+  const last = (pluginState.runtime || {}).last;
+  const records = pluginChangeRecords(last);
+  const running = Boolean((pluginState.runtime || {}).running) || pluginState.busy;
+  const label = btn.querySelector('span');
+  const noun = last && last.dry_run ? '将改写的文件' : '已改写的文件';
+  if (label) label.textContent = records.length ? `${noun} (${records.length})` : noun;
+  btn.disabled = running || records.length === 0;
+  btn.title = running
+    ? '插件正在运行，请等待本次执行结束'
+    : records.length
+      ? last && last.dry_run
+        ? '预览记录：本次将改写的 .strm 文件'
+        : '查看并浏览本次已改写的 .strm 文件'
+      : '本次结果没有改写记录';
+}
+
+function renderPluginReport() {
+  const host = byId('plugin-result-body');
+  if (!host) return;
+  host.textContent = '';
+  syncPluginResultActions();
+
+  const runtime = pluginState.runtime || {};
+  if (runtime.running) {
+    const box = element('div', 'plugin-running');
+    box.appendChild(icon('refresh', 'icon-sm'));
+    box.appendChild(
+      element(
+        'span',
+        null,
+        runtime.mode === 'preview' ? '正在预览（不会写盘）…' : '正在替换地址（请勿关闭页面）…',
+      ),
+    );
+    host.appendChild(box);
+    return;
+  }
+
+  const last = runtime.last;
+  if (!last) {
+    host.appendChild(
+      element('p', 'plugin-empty', '尚未运行；选择任务目录后点击「预览」或「运行插件」。'),
+    );
+    return;
+  }
+
+  const stats = element('div', 'plugin-stats');
+  stats.appendChild(pluginStat('任务目录', last.task_count));
+  stats.appendChild(pluginStat('扫描 .strm', last.file_count));
+  stats.appendChild(
+    pluginStat(last.dry_run ? '将改写' : '已改写', last.rewritten_count, 'accent'),
+  );
+  stats.appendChild(pluginStat('已是目标地址', last.already_count));
+  stats.appendChild(pluginStat('未匹配', last.unmatched_count));
+  stats.appendChild(
+    pluginStat('失败', last.failed_count, last.failed_count ? 'danger' : ''),
+  );
+  host.appendChild(stats);
+
+  if (Array.isArray(last.tasks) && last.tasks.length) {
+    const wrap = element('div', 'table-wrap plugin-table-wrap');
+    const table = element('table', 'data-table plugin-table');
+    const thead = element('thead');
+    const headRow = element('tr');
+    for (const label of ['任务', '文件', '改写', '已是目标', '未匹配', '失败']) {
+      headRow.appendChild(element('th', null, label));
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    const tbody = element('tbody');
+    for (const task of last.tasks) {
+      const row = element('tr', 'row');
+      const taskCell = element('td');
+      const taskInner = element('div', 'plugin-task-cell');
+      taskInner.appendChild(element('span', 'plugin-task-cell-name', task.task_id || '—'));
+      const pathNode = element('code', 'plugin-sample-path', task.target_dir || '—');
+      pathNode.title = task.target_dir || '';
+      taskInner.appendChild(pathNode);
+      if (task.error) {
+        taskInner.appendChild(element('span', 'plugin-task-error', task.error));
+      }
+      taskCell.appendChild(taskInner);
+      row.appendChild(taskCell);
+      row.appendChild(element('td', 'cell-dim', String(task.file_count)));
+      row.appendChild(element('td', null, String(task.rewritten_count)));
+      row.appendChild(element('td', 'cell-dim', String(task.already_count)));
+      row.appendChild(element('td', 'cell-dim', String(task.unmatched_count)));
+      row.appendChild(
+        element(
+          'td',
+          task.failed_count ? 'plugin-fail-count' : 'cell-dim',
+          String(task.failed_count),
+        ),
+      );
+      tbody.appendChild(row);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    host.appendChild(wrap);
+  }
+
+  if (Array.isArray(last.failures) && last.failures.length) {
+    const box = element('div', 'plugin-failures');
+    box.appendChild(element('h5', null, '失败文件'));
+    for (const failure of last.failures) {
+      const row = element('div', 'plugin-failure');
+      row.appendChild(element('code', 'plugin-sample-path', failure.path));
+      row.appendChild(element('span', null, failure.message));
+    }
+    if (last.failures_truncated) {
+      box.appendChild(element('p', 'plugin-empty', '失败明细只显示前 50 条。'));
+    }
+    host.appendChild(box);
+  }
+
+  if (Array.isArray(last.errors) && last.errors.length) {
+    const box = element('div', 'plugin-errors');
+    box.appendChild(element('h5', null, '其他问题'));
+    for (const message of last.errors) box.appendChild(element('p', null, message));
+    host.appendChild(box);
+  }
+}
+
+function syncPluginTaskCount() {
+  const count = byId('plugin-task-count');
+  if (!count) return;
+  count.textContent = `已选 ${pluginState.selected.size} / ${pluginState.tasks.length}`;
+}
+
+function syncPluginActions() {
+  const saveBtn = byId('plugin-save');
+  if (!saveBtn) return;
+
+  const dirty = pluginDirty();
+  const runtime = pluginState.runtime || {};
+  const running = Boolean(runtime.running) || pluginState.busy;
+  const selected = pluginState.selected.size;
+
+  saveBtn.disabled = !dirty || running || pluginState.saving;
+  saveBtn.title = dirty ? '把当前配置写入 plugins.yaml' : '没有需要保存的改动';
+
+  syncPluginTaskCount();
+
+  for (const id of ['plugin-preview', 'plugin-run']) {
+    const node = byId(id);
+    if (!node) continue;
+    node.disabled = dirty || running || selected === 0;
+    node.title = dirty
+      ? '请先保存插件配置'
+      : running
+        ? '插件正在运行，请等待本次执行结束'
+        : selected === 0
+          ? '请至少选择一个任务目录'
+          : '使用已保存的配置';
+  }
+
+  const status = byId('plugin-status');
+  if (status) {
+    status.className = 'pill';
+    if (running) {
+      status.classList.add('pill-warn');
+      status.textContent = runtime.mode === 'preview' ? '预览中…' : '运行中…';
+    } else if (dirty) {
+      status.classList.add('pill-warn');
+      status.textContent = '配置未保存';
+    } else {
+      status.classList.add('pill-ok');
+      status.textContent = '已保存';
+    }
+  }
+
+  const hint = byId('plugin-hint');
+  if (hint) {
+    hint.classList.toggle('is-warn', dirty || selected === 0);
+    hint.textContent = dirty
+      ? '配置有未保存的修改，保存后才能预览或运行。'
+      : running
+        ? '插件正在处理文件，完成后会自动刷新结果。'
+        : selected === 0
+          ? '请勾选至少一个任务目录；勾选一个即为单选，勾选多个即为批量处理。'
+          : `已选择 ${selected} 个任务目录，预览与运行都会使用已保存的配置。`;
+  }
+
+  syncPluginResultActions();
+}
+
+let pluginLogClose = null;
+
+function closePluginLog() {
+  if (!pluginLogClose) return;
+  const dispose = pluginLogClose;
+  pluginLogClose = null;
+  dispose();
+}
+
+function openPluginChangeLog() {
+  closePluginLog();
+  const last = (pluginState.runtime || {}).last;
+  const records = pluginChangeRecords(last);
+  if (!records.length) {
+    toast('warn', '本次结果没有可浏览的改写记录');
+    return;
+  }
+
+  const taskIds = Array.from(
+    new Set(records.map((record) => String(record.task_id || '')).filter(Boolean)),
+  );
+  let filterTask = '';
+  let keyword = '';
+  let pageIndex = 0;
+
+  const mask = element('div', 'modal-mask');
+  const modal = element('div', 'modal modal-log plugin-log-modal');
+
+  const head = element('div', 'modal-head');
+  head.appendChild(
+    element(
+      'span',
+      'modal-title',
+      `${last.dry_run ? '将改写' : '已改写'}的文件 · Strm 地址切换`,
+    ),
+  );
+  head.appendChild(element('span', 'pill', `${records.length} 条`));
+  head.appendChild(iconButton('', 'close', '关闭', () => closePluginLog()));
+  modal.appendChild(head);
+
+  const toolbar = element('div', 'log-toolbar plugin-log-toolbar');
+  const taskSelect = document.createElement('select');
+  taskSelect.className = 'input plugin-log-task';
+  taskSelect.setAttribute('aria-label', '按任务筛选改写记录');
+  const allTasks = document.createElement('option');
+  allTasks.value = '';
+  allTasks.textContent = '全部任务';
+  taskSelect.appendChild(allTasks);
+  for (const id of taskIds) {
+    const option = document.createElement('option');
+    option.value = id;
+    option.textContent = id;
+    taskSelect.appendChild(option);
+  }
+  taskSelect.addEventListener('change', () => {
+    filterTask = taskSelect.value;
+    pageIndex = 0;
+    renderRows();
+  });
+  toolbar.appendChild(taskSelect);
+
+  const search = document.createElement('input');
+  search.type = 'search';
+  search.className = 'input log-search';
+  search.placeholder = '按文件路径、原地址或新地址过滤';
+  search.setAttribute('aria-label', '改写记录关键词过滤');
+  search.addEventListener('input', () => {
+    keyword = search.value;
+    pageIndex = 0;
+    renderRows();
+  });
+  toolbar.appendChild(search);
+
+  const count = element('span', 'log-count');
+  toolbar.appendChild(count);
+  modal.appendChild(toolbar);
+
+  const body = element('div', 'modal-body log-body');
+  modal.appendChild(body);
+
+  const foot = element('div', 'modal-foot plugin-log-foot');
+  const prev = button('btn btn-ghost btn-small', '上一页', 'chevron-up', () => {
+    pageIndex = Math.max(0, pageIndex - 1);
+    renderRows();
+  });
+  const indicator = element('span', 'plugin-log-page');
+  const next = button('btn btn-ghost btn-small', '下一页', 'chevron', () => {
+    pageIndex += 1;
+    renderRows();
+  });
+  foot.appendChild(prev);
+  foot.appendChild(indicator);
+  foot.appendChild(next);
+  foot.appendChild(button('btn btn-primary btn-small', '关闭', null, () => closePluginLog()));
+  modal.appendChild(foot);
+
+  mask.appendChild(modal);
+  document.body.appendChild(mask);
+
+  function filteredRecords() {
+    const needle = String(keyword || '').trim().toLowerCase();
+    return records.filter((record) => {
+      if (filterTask && String(record.task_id || '') !== filterTask) return false;
+      if (!needle) return true;
+      return [record.path, record.from, record.to, record.task_id].some((value) =>
+        String(value || '').toLowerCase().includes(needle),
+      );
+    });
+  }
+
+  function renderRows() {
+    const filtered = filteredRecords();
+    const totalPages = Math.max(1, Math.ceil(filtered.length / PLUGIN_LOG_PAGE_SIZE));
+    pageIndex = Math.min(Math.max(pageIndex, 0), totalPages - 1);
+    const start = pageIndex * PLUGIN_LOG_PAGE_SIZE;
+    const end = Math.min(start + PLUGIN_LOG_PAGE_SIZE, filtered.length);
+
+    body.textContent = '';
+    if (!filtered.length) {
+      body.appendChild(element('p', 'modal-hint', '没有匹配的改写记录，试试其他关键词或任务。'));
+    } else {
+      const list = element('div', 'log-lines plugin-log-lines');
+      for (let index = start; index < end; index += 1) {
+        const record = filtered[index];
+        const line = element('div', 'log-line plugin-log-line');
+        line.appendChild(element('span', 'plugin-log-index', String(index + 1).padStart(4, '0')));
+        line.appendChild(
+          element('span', 'plugin-log-task', record.task_id ? String(record.task_id) : '—'),
+        );
+        const path = element('code', 'plugin-sample-path', String(record.path || ''));
+        path.title = String(record.path || '');
+        line.appendChild(path);
+        const urls = element('div', 'plugin-sample-url');
+        urls.appendChild(element('span', 'plugin-url-from', String(record.from || '')));
+        urls.appendChild(icon('chevron', 'icon-sm'));
+        urls.appendChild(element('span', 'plugin-url-to', String(record.to || '')));
+        line.appendChild(urls);
+        list.appendChild(line);
+      }
+      body.appendChild(list);
+    }
+
+    prev.disabled = !filtered.length || pageIndex === 0;
+    next.disabled = !filtered.length || pageIndex >= totalPages - 1;
+    indicator.textContent = filtered.length ? `第 ${pageIndex + 1} / ${totalPages} 页` : '第 0 / 0 页';
+
+    const parts = [`显示 ${filtered.length ? start + 1 : 0}-${end} / ${filtered.length} 条`];
+    if (filtered.length !== records.length) {
+      parts.push(`已过滤 ${records.length - filtered.length} 条`);
+    }
+    if (last.changes_truncated) parts.push('仅保留前 1000 条改写记录');
+    count.textContent = parts.join(' · ');
+  }
+
+  const onKeydown = (event) => {
+    if (event.key === 'Escape') closePluginLog();
+  };
+  const onMaskClick = (event) => {
+    if (event.target === mask) closePluginLog();
+  };
+  window.addEventListener('keydown', onKeydown);
+  mask.addEventListener('click', onMaskClick);
+  pluginLogClose = () => {
+    window.removeEventListener('keydown', onKeydown);
+    mask.remove();
+  };
+
+  renderRows();
+}
+
+async function savePluginConfig() {
+  if (pluginState.saving) return;
+  const payload = pluginConfigPayload();
+  const invalid = validatePluginPayload(payload);
+  if (invalid) {
+    toast('warn', invalid);
+    return;
+  }
+
+  pluginState.saving = true;
+  clearAlert();
+  syncPluginActions();
+  try {
+    const { response, data } = await requestPluginSave({
+      base_version: pluginState.version,
+      config: payload,
+    });
+    if (!response.ok) {
+      if (response.status === 409) {
+        toast('error', data.message || '插件配置已被其他会话修改');
+        await loadPlugins();
+        return;
+      }
+      if (response.status === 422) {
+        showAlert(
+          'error',
+          data.message || '插件配置校验未通过',
+          (data.errors || []).map((item) => item.message),
+        );
+        return;
+      }
+      throw new Error(data.message || `保存失败（HTTP ${response.status}）`);
+    }
+
+    pluginState.version = data.version || pluginState.version;
+    pluginState.config = normalizePluginConfig(payload);
+    pluginState.savedConfig = JSON.stringify(pluginConfigPayload());
+    toast('ok', data.message || '插件配置已保存');
+    renderPluginPage();
+  } catch (err) {
+    toast('error', `保存插件配置失败：${err.message}`);
+  } finally {
+    pluginState.saving = false;
+    syncPluginActions();
+  }
+}
+
+async function triggerPlugin(mode) {
+  if (pluginDirty()) {
+    toast('warn', '请先保存插件配置');
+    return;
+  }
+  const ids = Array.from(pluginState.selected);
+  if (!ids.length) {
+    toast('warn', '请先选择任务目录');
+    return;
+  }
+  if (pluginState.busy || (pluginState.runtime && pluginState.runtime.running)) {
+    toast('warn', '插件正在运行，请等待本次执行结束');
+    return;
+  }
+
+  pluginState.busy = true;
+  syncPluginActions();
+  try {
+    const { response, data } = await requestPluginAction(mode, ids);
+    if (!response.ok) {
+      pluginState.busy = false;
+      syncPluginActions();
+      toast('error', data.message || `触发失败（HTTP ${response.status}）`);
+      return;
+    }
+    toast('ok', data.message || (mode === 'preview' ? '已开始预览' : '已开始运行插件'));
+    pluginState.runtime = Object.assign({}, pluginState.runtime, {
+      running: true,
+      mode,
+      started_at: new Date().toISOString(),
+    });
+    closePluginLog();
+    pluginState.page = 'result';
+    renderPluginPage(true);
+    startPluginPolling();
+  } catch (err) {
+    pluginState.busy = false;
+    syncPluginActions();
+    toast('error', `触发失败：${err.message}`);
+  }
+}
+
+function startPluginPolling() {
+  if (pluginState.pollTimer != null) return;
+  pluginState.pollTimer = window.setInterval(pollPluginRuntime, PLUGIN_POLL_INTERVAL);
+  pollPluginRuntime();
+}
+
+function stopPluginPolling() {
+  if (pluginState.pollTimer == null) return;
+  window.clearInterval(pluginState.pollTimer);
+  pluginState.pollTimer = null;
+}
+
+async function pollPluginRuntime() {
+  if (state.active !== 'plugins') {
+    stopPluginPolling();
+    return;
+  }
+  try {
+    const data = await requestPluginRuntime();
+    pluginState.version = data.version || pluginState.version;
+    pluginState.runtime = data.runtime || {};
+
+    if (pluginState.runtime.running) {
+      syncPluginActions();
+      renderPluginReport();
+      return;
+    }
+
+    pluginState.busy = false;
+    stopPluginPolling();
+    const last = pluginState.runtime.last;
+    if (last) {
+      toast(
+        'ok',
+        last.dry_run
+          ? `预览完成：将改写 ${last.rewritten_count} 个文件`
+          : `插件运行完成：改写 ${last.rewritten_count} 个文件`,
+      );
+    }
+    if (state.active === 'plugins') renderPluginPage();
+  } catch (err) {
+    // 轮询失败不打断执行；401 已由 requestPlugins 跳转登录页。
+  }
+}
 
 let browserView = null;
 
