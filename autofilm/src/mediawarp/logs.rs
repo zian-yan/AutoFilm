@@ -65,6 +65,24 @@ pub struct Snapshot {
     pub lines: Vec<String>,
     /// 是否因为上限丢掉了更早的内容。
     pub truncated: bool,
+    /// 本次读到的文件末尾字节偏移，下一轮请求原样回传即可只取新增内容。
+    pub offset: u64,
+    /// 相对客户端游标是否发生了重置（首次读取、跨天、文件变小、积压超过上限）。
+    pub reset: bool,
+}
+
+impl Snapshot {
+    fn empty(source: Source, day: Option<String>) -> Self {
+        Self {
+            source,
+            path: None,
+            day,
+            lines: Vec::new(),
+            truncated: false,
+            offset: 0,
+            reset: true,
+        }
+    }
 }
 
 /// 读取 `dir` 下最近一天里指定来源的日志。
@@ -72,34 +90,91 @@ pub struct Snapshot {
 /// 找不到日期分目录、或分目录里没有该文件时返回空行集而不是错误：这两种情况在
 /// 首次启动、切换 `log.*.file` 开关后都属于正常状态，应由面板显示空态提示。
 pub fn read(dir: &Path, source: Source) -> Snapshot {
+    read_since(dir, source, None)
+}
+
+/// 增量读取：`since = (day, offset)` 时只读该偏移之后的新增字节。
+///
+/// 访问日志在图片/字幕请求密集时增长很快，如果每秒都从尾部重读 4MB，
+/// 面板开着日志弹窗就会持续占用磁盘与 CPU。这里只在「同一天 + 偏移未越过文件尾 +
+/// 积压不超过单次读取上限」时走增量，其余情况（跨天、文件被轮转/截断、长时间没拉）
+/// 一律退回整段读取并置 `reset`，保证前端不会漏内容。
+pub fn read_since(dir: &Path, source: Source, since: Option<(String, u64)>) -> Snapshot {
     let Some((day_dir, day)) = latest_day_dir(dir) else {
-        return Snapshot {
-            source,
-            path: None,
-            day: None,
-            lines: Vec::new(),
-            truncated: false,
-        };
+        return Snapshot::empty(source, None);
     };
 
     let path = day_dir.join(source.file_name());
-    let Ok((lines, truncated)) = tail_lines(&path, MAX_LINES, MAX_BYTES) else {
-        return Snapshot {
-            source,
-            path: None,
-            day: Some(day),
-            lines: Vec::new(),
-            truncated: false,
-        };
+    let Ok(len) = fs::metadata(&path).map(|meta| meta.len()) else {
+        return Snapshot::empty(source, Some(day));
     };
 
+    if let Some((since_day, since_offset)) = since
+        && since_day == day
+        && since_offset <= len
+        && len - since_offset <= MAX_BYTES
+        && let Ok((lines, offset)) = read_from(&path, since_offset)
+    {
+        return Snapshot {
+            source,
+            path: Some(path.display().to_string()),
+            day: Some(day),
+            lines,
+            truncated: false,
+            offset,
+            reset: false,
+        };
+    }
+
+    let (lines, truncated, offset) =
+        tail_lines(&path, MAX_LINES, MAX_BYTES).unwrap_or((Vec::new(), false, len));
     Snapshot {
         source,
         path: Some(path.display().to_string()),
         day: Some(day),
         lines,
         truncated,
+        // 偏移停在最后一个完整行之后：下一轮从这里继续增量。
+        offset,
+        reset: true,
     }
+}
+
+/// 从 `offset` 起读到文件尾，只保留以换行结尾的完整行。
+///
+/// 直接按字节切分而不是 lines() 后回推长度：日志里混进非法 UTF-8 时
+/// `from_utf8_lossy` 会改变长度，用原始字节定位才准确。
+fn read_from(path: &Path, offset: u64) -> io::Result<(Vec<String>, u64)> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if offset > len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "offset 超过文件长度",
+        ));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+
+    let mut bytes = Vec::new();
+    file.take(len - offset).read_to_end(&mut bytes)?;
+
+    let complete = if bytes.is_empty() {
+        0
+    } else if bytes.ends_with(b"\n") {
+        bytes.len()
+    } else {
+        // 末尾是写了一半的行：这一轮不返回，偏移也停在该行开头，下一轮再读。
+        bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |pos| pos + 1)
+    };
+
+    let text = String::from_utf8_lossy(&bytes[..complete]);
+    Ok((
+        text.lines().map(str::to_string).collect(),
+        offset + complete as u64,
+    ))
 }
 
 /// 找出 `dir` 下日期最新的分目录，返回目录路径与其名字。
@@ -128,22 +203,43 @@ fn latest_day_dir(dir: &Path) -> Option<(PathBuf, String)> {
     best.map(|(_, path, name)| (path, name))
 }
 
-/// 从文件尾部读出最近的若干行，返回 `(行, 是否截断)`。
+/// 从文件尾部读出最近的若干行，返回 `(行, 是否截断, 安全偏移)`。
 ///
 /// 先按字节上限定位起点，再按行数裁剪；因为起点很可能落在半行中间（甚至在多字节
 /// 字符中间），所以第一行整行丢弃——那半行本来就不完整，显示出来只会误导。
-fn tail_lines(path: &Path, max_lines: usize, max_bytes: u64) -> io::Result<(Vec<String>, bool)> {
+///
+/// 第三个返回值是「最后一个完整行之后」的字节位置：末尾若还留着没写完的半行，
+/// 偏移会停在该行开头，下一轮增量读取才不会漏掉它。
+fn tail_lines(
+    path: &Path,
+    max_lines: usize,
+    max_bytes: u64,
+) -> io::Result<(Vec<String>, bool, u64)> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let skip_bytes = len > max_bytes;
+    let start = if skip_bytes { len - max_bytes } else { 0 };
     if skip_bytes {
-        file.seek(SeekFrom::Start(len - max_bytes))?;
+        file.seek(SeekFrom::Start(start))?;
     }
 
     let mut bytes = Vec::new();
     file.take(max_bytes).read_to_end(&mut bytes)?;
+    // 末尾没有换行说明最后一行还没写完：与增量读取保持一致，先不展示，
+    // 等下一次读取（补上换行后）再带出来，避免同一行在整段/增量之间重复出现。
+    let complete = if bytes.is_empty() {
+        0
+    } else if bytes.ends_with(b"\n") {
+        bytes.len()
+    } else {
+        bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |pos| pos + 1)
+    };
+
     // 非法字节用替换字符兜底：日志里混进半截多字节字符时不能让整个弹窗报错。
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(&bytes[..complete]);
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     if skip_bytes && !lines.is_empty() {
         lines.remove(0);
@@ -154,7 +250,7 @@ fn tail_lines(path: &Path, max_lines: usize, max_bytes: u64) -> io::Result<(Vec<
         lines.drain(..dropped);
     }
 
-    Ok((lines, skip_bytes || dropped > 0))
+    Ok((lines, skip_bytes || dropped > 0, start + complete as u64))
 }
 
 #[cfg(test)]
@@ -250,13 +346,18 @@ mod tests {
         let body: String = (0..20).map(|i| format!("line-{i:04}\n")).collect();
         fs::write(&path, body).unwrap();
 
-        let (lines, truncated) = tail_lines(&path, 100, 45).unwrap();
+        let (lines, truncated, offset) = tail_lines(&path, 100, 45).unwrap();
 
         assert!(truncated);
         // 45 字节从半行处开始，那半行必须被丢掉，其余各行保持完整。
         assert!(lines.iter().all(|line| line.starts_with("line-")));
         assert_eq!(lines.last().unwrap(), "line-0019");
         assert!(lines.len() <= 4);
+        assert_eq!(
+            offset,
+            fs::metadata(&path).unwrap().len(),
+            "完整文件应读到末尾"
+        );
 
         fs::remove_file(&path).ok();
     }
@@ -267,5 +368,81 @@ mod tests {
         assert_eq!(Source::parse(" Service "), Some(Source::Service));
         assert_eq!(Source::parse("ACCESS"), Some(Source::Access));
         assert_eq!(Source::parse("stdout"), None);
+    }
+
+    #[test]
+    fn incremental_read_only_returns_appended_lines() {
+        let root = temp_dir("incremental");
+        let path = write_day(&root, "2026-11-19", "access.log", "line-1\nline-2\n");
+
+        let first = read_since(&root, Source::Access, None);
+        assert!(first.reset, "首次读取必须整段返回");
+        assert_eq!(first.lines, vec!["line-1", "line-2"]);
+        assert_eq!(first.offset, 14, "offset 应停在文件末尾");
+        let day = first.day.clone().expect("day");
+
+        // 没有新内容：增量应为空且不重置。
+        let idle = read_since(&root, Source::Access, Some((day.clone(), first.offset)));
+        assert!(!idle.reset);
+        assert!(idle.lines.is_empty());
+        assert_eq!(idle.offset, first.offset);
+
+        // 追加两行后只回这两行。
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("line-3\nline-4\n");
+        fs::write(&path, text).unwrap();
+        let delta = read_since(&root, Source::Access, Some((day, first.offset)));
+        assert!(!delta.reset);
+        assert_eq!(delta.lines, vec!["line-3", "line-4"]);
+        assert_eq!(delta.offset, 28);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn incremental_read_holds_back_unfinished_last_line() {
+        let root = temp_dir("incremental-partial");
+        let path = write_day(&root, "2026-11-19", "service.log", "done\nhalf");
+
+        let first = read_since(&root, Source::Service, None);
+        assert_eq!(first.lines, vec!["done"], "未写完的行不应展示");
+        assert_eq!(first.offset, 5, "offset 不能越过未完成的行");
+
+        // 补上剩余内容与换行后，增量应恰好带回这一整行。
+        fs::write(&path, "done\nhalf-line\n").unwrap();
+        let delta = read_since(
+            &root,
+            Source::Service,
+            Some((first.day.clone().unwrap(), first.offset)),
+        );
+        assert!(!delta.reset);
+        assert_eq!(delta.lines, vec!["half-line"]);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn incremental_read_resets_on_day_change_and_file_shrink() {
+        let root = temp_dir("incremental-reset");
+        write_day(&root, "2026-11-19", "access.log", "old\n");
+        let first = read_since(&root, Source::Access, None);
+
+        // 跨天：即使 offset 合法也必须整段重读。
+        write_day(&root, "2026-11-20", "access.log", "new-1\nnew-2\n");
+        let next_day = read_since(
+            &root,
+            Source::Access,
+            Some(("2026-11-19".to_string(), first.offset)),
+        );
+        assert!(next_day.reset);
+        assert_eq!(next_day.day.as_deref(), Some("2026-11-20"));
+        assert_eq!(next_day.lines, vec!["new-1", "new-2"]);
+
+        // 文件被轮转/截断：offset 超过当前长度时同样重置。
+        let shrunk = read_since(&root, Source::Access, Some(("2026-11-20".to_string(), 999)));
+        assert!(shrunk.reset);
+        assert_eq!(shrunk.lines, vec!["new-1", "new-2"]);
+
+        fs::remove_dir_all(&root).ok();
     }
 }

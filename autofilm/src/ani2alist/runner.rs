@@ -220,14 +220,14 @@ impl<T: TimeZone> Ani2Alist<T> {
 }
 
 async fn read_limited(response: reqwest::Response, url: &str) -> Result<String> {
-    if let Some(length) = response.content_length() {
-        if length > MAX_RESPONSE_BYTES {
-            return Err(Error::ResponseTooLarge {
-                size: length,
-                limit: MAX_RESPONSE_BYTES,
-                url: url.to_string(),
-            });
-        }
+    if let Some(length) = response.content_length()
+        && length > MAX_RESPONSE_BYTES
+    {
+        return Err(Error::ResponseTooLarge {
+            size: length,
+            limit: MAX_RESPONSE_BYTES,
+            url: url.to_string(),
+        });
     }
 
     let mut body = Vec::new();

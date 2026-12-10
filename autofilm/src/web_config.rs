@@ -100,8 +100,8 @@ impl WebConfig {
             return Ok(Self::default());
         }
 
-        let value: serde_yaml::Value = serde_yaml::from_str(text)?;
-        let parsed: Option<WebConfig> = serde_yaml::from_value(value)?;
+        let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)?;
+        let parsed: Option<WebConfig> = serde_yaml_ng::from_value(value)?;
         Ok(parsed.unwrap_or_default())
     }
 

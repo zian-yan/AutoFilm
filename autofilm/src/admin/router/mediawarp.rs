@@ -59,7 +59,13 @@ pub(super) fn log_handler(ctx: &AdminContext, request: &Request) -> Response {
     };
 
     let dir = ctx.mediawarp.log_dir();
-    let snapshot = mediawarp::logs::read(&dir, source);
+    // since 由前端上一轮的 (day, offset) 原样回传；缺省或结构不对时按整段读取处理。
+    let since = body.get("since").and_then(|value| {
+        let day = value.get("day").and_then(Value::as_str)?;
+        let offset = value.get("offset").and_then(Value::as_u64)?;
+        Some((day.to_string(), offset))
+    });
+    let snapshot = mediawarp::logs::read_since(&dir, source, since);
 
     Response::json(
         200,
@@ -70,6 +76,8 @@ pub(super) fn log_handler(ctx: &AdminContext, request: &Request) -> Response {
             "day": snapshot.day,
             "lines": snapshot.lines,
             "truncated": snapshot.truncated,
+            "offset": snapshot.offset,
+            "reset": snapshot.reset,
             "file_enabled": file_enabled,
             "managed": config.enable,
             "limit": mediawarp::logs::MAX_LINES,

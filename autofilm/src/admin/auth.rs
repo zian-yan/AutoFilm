@@ -333,7 +333,7 @@ fn parse_salt(text: &str) -> Option<[u8; SALT_BYTES]> {
         return None;
     }
     let mut salt = [0u8; SALT_BYTES];
-    for (index, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
+    for (index, chunk) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let chunk = std::str::from_utf8(chunk).ok()?;
         salt[index] = u8::from_str_radix(chunk, 16).ok()?;
     }
@@ -504,10 +504,10 @@ impl Default for LoginGuard {
 impl LoginGuard {
     pub fn locked_remaining(&self, key: &str) -> Option<u64> {
         let mut inner = self.inner.lock().ok()?;
-        let locked_until = inner.attempts.get(key).and_then(|entry| entry.locked_until);
-        let Some(until) = locked_until else {
-            return None;
-        };
+        let until = inner
+            .attempts
+            .get(key)
+            .and_then(|entry| entry.locked_until)?;
 
         let now = Instant::now();
         if until > now {

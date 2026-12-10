@@ -18,10 +18,10 @@ pub enum Error {
     Read(#[source] std::io::Error),
 
     #[error("解析配置文件失败: {0}")]
-    Parse(#[from] serde_yaml::Error),
+    Parse(#[from] serde_yaml_ng::Error),
 
     #[error("序列化配置失败: {0}")]
-    Serialize(#[source] serde_yaml::Error),
+    Serialize(#[source] serde_yaml_ng::Error),
 
     #[error("写入配置文件失败: {0}")]
     Write(#[source] std::io::Error),
@@ -151,10 +151,10 @@ impl Config {
             return Ok(Self::default());
         }
 
-        let value: serde_yaml::Value = serde_yaml::from_str(text)?;
+        let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)?;
         warn_legacy_web_section(&value);
         warn_legacy_alist2strm_fields(&value);
-        let parsed: Option<Config> = serde_yaml::from_value(value)?;
+        let parsed: Option<Config> = serde_yaml_ng::from_value(value)?;
         Ok(parsed.unwrap_or_default())
     }
 
@@ -192,11 +192,11 @@ pub(crate) fn is_blank_yaml(text: &str) -> bool {
         .all(|line| line.is_empty() || line.starts_with('#'))
 }
 
-fn warn_legacy_web_section(value: &serde_yaml::Value) {
+fn warn_legacy_web_section(value: &serde_yaml_ng::Value) {
     let Some(map) = value.as_mapping() else {
         return;
     };
-    if map.contains_key(&serde_yaml::Value::String("web".to_string())) {
+    if map.contains_key(serde_yaml_ng::Value::String("web".to_string())) {
         warn!(
             "业务配置中仍存在 `web:` 分区，该分区已拆分到独立的 web.yaml，本次将被忽略；\
              请把该段内容迁移到 web.yaml 后从业务配置中删除"
@@ -204,7 +204,7 @@ fn warn_legacy_web_section(value: &serde_yaml::Value) {
     }
 }
 
-fn warn_legacy_alist2strm_fields(value: &serde_yaml::Value) {
+fn warn_legacy_alist2strm_fields(value: &serde_yaml_ng::Value) {
     let Some(tasks) = value
         .get("alist2strm_tasks")
         .and_then(|tasks| tasks.as_sequence())
@@ -217,7 +217,7 @@ fn warn_legacy_alist2strm_fields(value: &serde_yaml::Value) {
             continue;
         };
         for key in ["concurrency", "download", "sync", "strm_ext"] {
-            if map.contains_key(serde_yaml::Value::String(key.to_string())) {
+            if map.contains_key(serde_yaml_ng::Value::String(key.to_string())) {
                 warn!(
                     index,
                     field = key,
@@ -230,7 +230,7 @@ fn warn_legacy_alist2strm_fields(value: &serde_yaml::Value) {
 }
 
 pub(crate) fn save_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    let yaml = serde_yaml::to_string(value)
+    let yaml = serde_yaml_ng::to_string(value)
         .map_err(|err| std::io::Error::other(format!("序列化配置失败: {err}")))?;
     save_atomic_bytes(path, yaml.as_bytes())
 }
@@ -671,13 +671,13 @@ fn validate_ani2alist(
                 "RSS 地址需为 http:// 或 https:// 开头的完整地址",
             ));
         }
-        if let ani2alist::UpdateConfig::Keyword { keyword } = &item.update {
-            if keyword.trim().is_empty() {
-                issues.push(ValidationIssue::new(
-                    format!("{base}.update.keyword"),
-                    "关键字模式下关键字不能为空",
-                ));
-            }
+        if let ani2alist::UpdateConfig::Keyword { keyword } = &item.update
+            && keyword.trim().is_empty()
+        {
+            issues.push(ValidationIssue::new(
+                format!("{base}.update.keyword"),
+                "关键字模式下关键字不能为空",
+            ));
         }
     }
 }
@@ -820,7 +820,7 @@ mod tests {
         };
 
         let masked = current.masked();
-        let yaml = serde_yaml::to_string(&masked).expect("masked config should serialize");
+        let yaml = serde_yaml_ng::to_string(&masked).expect("masked config should serialize");
         for secret in ["p@ss", "123456", "sk-live-abc", "media-server-key"] {
             assert!(!yaml.contains(secret), "掩码后不应残留 {secret}:\n{yaml}");
         }

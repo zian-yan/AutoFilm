@@ -71,7 +71,7 @@ impl Doc {
 
 /// 渲染一份可直接交给 `mediawarp --config <path>` 的 YAML。
 pub fn render(config: &MediaWarpConfig) -> Result<String, String> {
-    let body = serde_yaml::to_string(&Doc::from_config(config))
+    let body = serde_yaml_ng::to_string(&Doc::from_config(config))
         .map_err(|err| format!("序列化 MediaWarp 配置失败: {err}"))?;
     Ok(format!("{HEADER}{body}"))
 }
@@ -84,7 +84,7 @@ pub fn parse_into(text: &str, base: &MediaWarpConfig) -> Result<MediaWarpConfig,
         return Err("配置文件为空或只有注释，没有可导入的内容".to_string());
     }
     let doc: Doc =
-        serde_yaml::from_str(text).map_err(|err| format!("解析 MediaWarp 配置失败: {err}"))?;
+        serde_yaml_ng::from_str(text).map_err(|err| format!("解析 MediaWarp 配置失败: {err}"))?;
     let config = doc.into_config(base);
     let issues = config.validate();
     if !issues.is_empty() {
@@ -107,6 +107,8 @@ pub fn parse(text: &str) -> Result<MediaWarpConfig, String> {
 
 #[cfg(test)]
 mod tests {
+    // 同上：逐项覆盖才是这些用例的意图。
+    #![allow(clippy::field_reassign_with_default)]
     use super::*;
 
     #[test]

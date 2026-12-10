@@ -410,6 +410,9 @@ pub(crate) fn is_go_duration(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // 用例刻意「先默认值、再逐条写入非法字段」，比一次性构造更贴近真实配置演进；
+    // 这里的风格 lint 不适用。
+    #![allow(clippy::field_reassign_with_default)]
     use super::*;
 
     #[test]

@@ -24,15 +24,15 @@ pub(super) fn companion_file_is_stale(
     if metadata.len() < remote_size {
         return true;
     }
-    if let Ok(modified) = metadata.modified() {
-        if let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH) {
-            let local_timestamp = duration.as_secs() as i64;
-            if remote_timestamps.contains(&local_timestamp) {
-                return false;
-            }
-            let newest = remote_timestamps.iter().copied().max().unwrap_or(i64::MIN);
-            return local_timestamp < newest;
+    if let Ok(modified) = metadata.modified()
+        && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        let local_timestamp = duration.as_secs() as i64;
+        if remote_timestamps.contains(&local_timestamp) {
+            return false;
         }
+        let newest = remote_timestamps.iter().copied().max().unwrap_or(i64::MIN);
+        return local_timestamp < newest;
     }
     false
 }

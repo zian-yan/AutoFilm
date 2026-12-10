@@ -1,17 +1,15 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
 pub enum Resolution {
     P480,
     P720,
+    #[default]
     P1080,
-    Custom { width: u32, height: u32 },
-}
-
-impl Default for Resolution {
-    fn default() -> Self {
-        Self::P1080
-    }
+    Custom {
+        width: u32,
+        height: u32,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -79,8 +77,8 @@ mod tests {
 
     #[test]
     fn parses_preset_and_custom_resolutions() {
-        let preset: Resolution = serde_yaml::from_str("1080p").unwrap();
-        let custom: Resolution = serde_yaml::from_str("{width: 1600, height: 900}").unwrap();
+        let preset: Resolution = serde_yaml_ng::from_str("1080p").unwrap();
+        let custom: Resolution = serde_yaml_ng::from_str("{width: 1600, height: 900}").unwrap();
 
         assert_eq!(preset, Resolution::P1080);
         assert_eq!(preset.dimensions().unwrap(), (1920, 1080));
@@ -96,7 +94,7 @@ mod tests {
 
     #[test]
     fn serializes_custom_resolution_with_named_dimensions() {
-        let yaml = serde_yaml::to_string(&Resolution::Custom {
+        let yaml = serde_yaml_ng::to_string(&Resolution::Custom {
             width: 1600,
             height: 900,
         })
@@ -109,7 +107,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_custom_resolution() {
-        let zero = serde_yaml::from_str::<Resolution>("{width: 0, height: 1080}");
+        let zero = serde_yaml_ng::from_str::<Resolution>("{width: 0, height: 1080}");
 
         assert!(zero.is_err());
     }

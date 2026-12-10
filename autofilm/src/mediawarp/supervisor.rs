@@ -93,22 +93,13 @@ pub struct CommitReport {
     pub note: String,
 }
 
+#[derive(Default)]
 struct Inner {
     child: Option<Child>,
     /// 上一次成功应用的完整配置，供回滚时按旧参数重新拉起。
     current: Option<MediaWarpConfig>,
     /// 尚未被 `finish()` 确认的回滚现场。
     undo: Option<Undo>,
-}
-
-impl Default for Inner {
-    fn default() -> Self {
-        Self {
-            child: None,
-            current: None,
-            undo: None,
-        }
-    }
 }
 
 struct Undo {
@@ -357,17 +348,15 @@ impl Supervisor {
         });
 
         // 步骤 1：先原子写盘（含 .bak 备份），新进程只会读到完整文件。
-        if needs_write {
-            if let Err(err) = save_atomic_bytes(&path, yaml.as_bytes()) {
-                inner.undo = None;
-                let message = format!("写入 {} 失败: {err}", path.display());
-                self.set_status(|status| {
-                    status.file_in_sync = false;
-                    status.last_error = Some(message.clone());
-                    status.phase = Phase::Failed;
-                });
-                return Err(message);
-            }
+        if needs_write && let Err(err) = save_atomic_bytes(&path, yaml.as_bytes()) {
+            inner.undo = None;
+            let message = format!("写入 {} 失败: {err}", path.display());
+            self.set_status(|status| {
+                status.file_in_sync = false;
+                status.last_error = Some(message.clone());
+                status.phase = Phase::Failed;
+            });
+            return Err(message);
         }
 
         // 步骤 2：关闭托管时只停进程，不做健康检查。
@@ -479,27 +468,27 @@ impl Supervisor {
         }
 
         let mut recovered = false;
-        if let Some(previous) = undo.previous.clone() {
-            if previous.enable {
-                // 与正常路径共用同一个 cwd 计算，避免回滚时 MediaWarp 的相对 logs/
-                // 落到别处（两处各写一遍最容易漂移）。
-                let cwd = self.process_cwd();
-                if let Ok(mut child) = spawn_process(&previous, &path, &cwd) {
-                    if wait_healthy(&mut child, &previous).await.is_ok() {
-                        let pid = child.id();
-                        inner.child = Some(child);
-                        inner.current = Some(previous);
-                        recovered = true;
-                        self.set_status(|status| {
-                            status.phase = Phase::Running;
-                            status.pid = pid;
-                            status.healthy = true;
-                        });
-                        info!(pid = ?pid, "已按回滚前的配置重新拉起 MediaWarp");
-                    } else {
-                        let _ = child.start_kill();
-                        let _ = child.wait().await;
-                    }
+        if let Some(previous) = undo.previous.clone()
+            && previous.enable
+        {
+            // 与正常路径共用同一个 cwd 计算，避免回滚时 MediaWarp 的相对 logs/
+            // 落到别处（两处各写一遍最容易漂移）。
+            let cwd = self.process_cwd();
+            if let Ok(mut child) = spawn_process(&previous, &path, &cwd) {
+                if wait_healthy(&mut child, &previous).await.is_ok() {
+                    let pid = child.id();
+                    inner.child = Some(child);
+                    inner.current = Some(previous);
+                    recovered = true;
+                    self.set_status(|status| {
+                        status.phase = Phase::Running;
+                        status.pid = pid;
+                        status.healthy = true;
+                    });
+                    info!(pid = ?pid, "已按回滚前的配置重新拉起 MediaWarp");
+                } else {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
                 }
             }
         }
@@ -627,6 +616,8 @@ fn is_fixed_path(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // 同上：逐项覆盖才是这些用例的意图。
+    #![allow(clippy::field_reassign_with_default)]
     use super::*;
 
     #[test]

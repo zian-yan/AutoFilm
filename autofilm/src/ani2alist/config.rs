@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn parses_rss_update_config() {
-        let config: Config = serde_yaml::from_str(
+        let config: Config = serde_yaml_ng::from_str(
             r#"
 id: 新番追更
 cron: 0 20 12 * * *
@@ -79,7 +79,7 @@ update:
 
     #[test]
     fn parses_season_and_keyword_update_configs() {
-        let latest: Config = serde_yaml::from_str(
+        let latest: Config = serde_yaml_ng::from_str(
             r#"
 id: 当前季度
 alist: 我的Alist
@@ -96,7 +96,7 @@ update:
                 if template.as_deref() == Some("{{ year }}年/{{ month }}月")
         ));
 
-        let latest_without_template: Config = serde_yaml::from_str(
+        let latest_without_template: Config = serde_yaml_ng::from_str(
             r#"
 id: 当前季度直写
 alist: 我的Alist
@@ -111,7 +111,7 @@ update:
             UpdateConfig::Latest { template: None }
         ));
 
-        let keyword: Config = serde_yaml::from_str(
+        let keyword: Config = serde_yaml_ng::from_str(
             r#"
 id: 自定义关键字
 alist: 我的Alist

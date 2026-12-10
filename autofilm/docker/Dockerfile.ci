@@ -27,3 +27,9 @@ VOLUME ["/config", "/logs", "/media", "/fonts"]
 WORKDIR /
 
 ENTRYPOINT ["./autofilm"]
+
+# 与 Dockerfile 中的定义保持一致：面板启用时用 /healthz，未启用时按进程存活算健康。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD sh -c 'wget -qO- --timeout=3 http://127.0.0.1:8080/healthz >/dev/null 2>&1 && exit 0; \
+               wget -qO- --timeout=3 http://127.0.0.1:8080/ >/dev/null 2>&1 && exit 1; \
+               exit 0'

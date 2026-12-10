@@ -190,7 +190,7 @@ mod tests {
         struct Root {
             alist2strm: GlobalConfig,
         }
-        let root: Root = serde_yaml::from_str(yaml).expect("global config should parse");
+        let root: Root = serde_yaml_ng::from_str(yaml).expect("global config should parse");
         root.alist2strm
     }
 
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn download_other_ext_is_normalized_and_deduped() {
         let download: DownloadOption =
-            serde_yaml::from_str("other_ext: ['.ZIP', 'zip', '']\n").expect("download option");
+            serde_yaml_ng::from_str("other_ext: ['.ZIP', 'zip', '']\n").expect("download option");
         assert_eq!(download.other_ext, vec![".zip".to_string()]);
     }
 }

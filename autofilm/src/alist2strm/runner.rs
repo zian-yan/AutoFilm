@@ -542,6 +542,9 @@ impl Alist2Strm {
         local_dir_covers(&local_dir, remote_modified).await
     }
 
+    // 这些 &mut 集合都是同一次扫描内的累积器（已处理路径、BDMV 合集、待扫描目录、
+    // 时间同步队列），生命周期彼此独立，装箱成结构体只会引入借用冲突。
+    #[allow(clippy::too_many_arguments)]
     async fn collect_and_process_paths(
         &self,
         context: Arc<RunContext>,
@@ -567,15 +570,15 @@ impl Alist2Strm {
             {
                 RunStats::inc(&context.stats.skipped_dir_count);
                 time_skipped_dirs.push(dir_path.clone());
-                if let Some(remote_modified) = remote_modified {
-                    if let Some(local_dir) = path::local_dir(
+                if let Some(remote_modified) = remote_modified
+                    && let Some(local_dir) = path::local_dir(
                         &self.config.source_dir,
                         &self.config.target_dir,
                         &dir_path,
                         self.config.flatten_mode,
-                    ) {
-                        dir_times.push((local_dir, remote_modified));
-                    }
+                    )
+                {
+                    dir_times.push((local_dir, remote_modified));
                 }
                 debug!("目录时间未变化，跳过: {dir_path}");
                 continue;
@@ -609,15 +612,15 @@ impl Alist2Strm {
                         dir_path = %full_path,
                         "发现 AList 子目录，加入扫描队列"
                     );
-                    if let Some(time) = remote_dir_time(&object) {
-                        if let Some(local_dir) = path::local_dir(
+                    if let Some(time) = remote_dir_time(&object)
+                        && let Some(local_dir) = path::local_dir(
                             &self.config.source_dir,
                             &self.config.target_dir,
                             &full_path,
                             self.config.flatten_mode,
-                        ) {
-                            dir_times.push((local_dir, time));
-                        }
+                        )
+                    {
+                        dir_times.push((local_dir, time));
                     }
                     let child_force = force || context.retry_dirs.contains(&full_path);
                     stack.push((full_path, Some(object.modified), child_force));
@@ -925,14 +928,14 @@ impl Alist2Strm {
                 url: url.to_string(),
             });
         }
-        if let Some(length) = response.content_length() {
-            if length > MAX_ATTACHMENT_BYTES {
-                return Err(Error::DownloadTooLarge {
-                    size: length,
-                    limit: MAX_ATTACHMENT_BYTES,
-                    url: url.to_string(),
-                });
-            }
+        if let Some(length) = response.content_length()
+            && length > MAX_ATTACHMENT_BYTES
+        {
+            return Err(Error::DownloadTooLarge {
+                size: length,
+                limit: MAX_ATTACHMENT_BYTES,
+                url: url.to_string(),
+            });
         }
 
         let temp_path = temp_file_path(local_path);
@@ -1289,7 +1292,10 @@ fn temp_file_path(local_path: &Path) -> PathBuf {
 }
 
 async fn stream_to_file(response: reqwest::Response, path: &Path, url: &str) -> Result<()> {
-    let mut file = fs::File::create(path).await?;
+    // 网络分片通常只有 8-16KB，直接逐片落盘会让每个分片都派发一次阻塞写任务；
+    // 先攒到 256KB 再写，能显著减少下载期的大文件 I/O 次数。
+    const WRITE_BUFFER: usize = 256 * 1024;
+    let mut file = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, fs::File::create(path).await?);
     let mut written = 0u64;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {

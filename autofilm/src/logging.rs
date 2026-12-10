@@ -81,11 +81,11 @@ pub fn init(
     let console_layer = tracing_subscriber::fmt::layer()
         .event_format(ReadableFormat::new(tz_timer.clone(), colorful_log))
         .with_ansi(colorful_log)
-        .with_filter(filter.clone());
+        .with_filter(filter);
 
     let subscriber = subscriber
         .with(console_layer)
-        .with(TaskLogLayer.with_filter(filter.clone()));
+        .with(TaskLogLayer.with_filter(filter));
 
     if log_path.is_empty() {
         subscriber.init();
@@ -103,7 +103,7 @@ pub fn init(
         .event_format(ReadableFormat::new(tz_timer, false))
         .with_ansi(false)
         .with_writer(file_writer)
-        .with_filter(filter.clone());
+        .with_filter(filter);
 
     subscriber.with(file_layer).init();
 

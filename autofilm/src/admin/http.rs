@@ -41,6 +41,9 @@ pub struct Response {
     pub content_type: String,
     pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
+    /// 体积较大的静态资源可以在启动后压缩一次并复用，避免每个新会话都重压一遍。
+    /// 命中 `Accept-Encoding: gzip` 时优先用它，而不是现算。
+    precompressed: Option<&'static [u8]>,
 }
 
 impl Response {
@@ -50,7 +53,14 @@ impl Response {
             content_type: content_type.into(),
             body: body.into(),
             headers: Vec::new(),
+            precompressed: None,
         }
+    }
+
+    /// 挂上预压缩字节；仅当请求声明支持 gzip 且内容可压缩时才会被使用。
+    pub fn with_precompressed(mut self, bytes: Option<&'static [u8]>) -> Self {
+        self.precompressed = bytes;
+        self
     }
 
     pub fn json(status: u16, value: &Value) -> Self {
@@ -116,16 +126,18 @@ impl Response {
         let accepts_gzip = request
             .header("accept-encoding")
             .is_some_and(|value| value.to_ascii_lowercase().contains("gzip"));
-        if accepts_gzip
-            && self.compressible()
-            && self.body.len() >= GZIP_MIN_BYTES
-            && let Some(compressed) = gzip(&self.body)
-        {
-            self.body = compressed;
-            self.headers
-                .push(("Content-Encoding".to_string(), "gzip".to_string()));
-            self.headers
-                .push(("Vary".to_string(), "Accept-Encoding".to_string()));
+        if accepts_gzip && self.compressible() && self.body.len() >= GZIP_MIN_BYTES {
+            let compressed = self
+                .precompressed
+                .map(|bytes| bytes.to_vec())
+                .or_else(|| gzip_bytes(&self.body));
+            if let Some(compressed) = compressed {
+                self.body = compressed;
+                self.headers
+                    .push(("Content-Encoding".to_string(), "gzip".to_string()));
+                self.headers
+                    .push(("Vary".to_string(), "Accept-Encoding".to_string()));
+            }
         }
 
         self
@@ -267,11 +279,7 @@ pub fn read_request(
         }
     }
 
-    let path = target
-        .split(|character| character == '?' || character == '#')
-        .next()
-        .unwrap_or("/")
-        .to_string();
+    let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
 
     let content_length = headers
         .get("content-length")
@@ -339,7 +347,8 @@ fn etag_matches(candidate: &str, etag: &str) -> bool {
     })
 }
 
-fn gzip(data: &[u8]) -> Option<Vec<u8>> {
+/// gzip 压缩；静态资源的预压缩也走这里，保证压缩级别只有一处定义。
+pub(crate) fn gzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
     use std::io::Write;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
     encoder.write_all(data).ok()?;
@@ -426,6 +435,27 @@ mod tests {
         let small = Response::new(200, "application/json", "{}".to_string())
             .prepare(&request(&[("accept-encoding", "gzip")]));
         assert_eq!(small.header_value("content-encoding"), None);
+    }
+
+    #[test]
+    fn precompressed_body_is_used_without_recompressing() {
+        // 用明显不同于现压结果的字节，证明走的是预压缩分支。
+        static PACKED: &[u8] = b"precompressed-payload";
+        let body = "a".repeat(4096);
+
+        let response = Response::new(200, "application/javascript", body.clone())
+            .with_precompressed(Some(PACKED))
+            .prepare(&request(&[("accept-encoding", "gzip")]));
+
+        assert_eq!(response.header_value("content-encoding"), Some("gzip"));
+        assert_eq!(response.body, PACKED.to_vec());
+
+        // 客户端不支持 gzip 时仍返回原文。
+        let identity = Response::new(200, "application/javascript", body.clone())
+            .with_precompressed(Some(PACKED))
+            .prepare(&request(&[]));
+        assert_eq!(identity.header_value("content-encoding"), None);
+        assert_eq!(identity.body.len(), body.len());
     }
 
     #[test]

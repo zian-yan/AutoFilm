@@ -89,7 +89,7 @@ pub async fn create_alist_clients(
             .public_url
             .clone()
             .unwrap_or_else(|| alist_config.base_url.clone());
-        match build_client(&alist_config).await {
+        match build_client(alist_config).await {
             Ok(client) => {
                 debug!(
                     id = %alist_config.id,
@@ -193,7 +193,7 @@ mod tests {
         let running = shared_guard(&running_key);
         let slot = running.try_acquire().expect("首次应能占用执行权");
 
-        prune_guards(&[active_key.clone()]);
+        prune_guards(std::slice::from_ref(&active_key));
         {
             let registry = RUN_GUARDS.get().unwrap().lock().unwrap();
             assert!(registry.contains_key(&active_key), "当前配置里的任务要保留");

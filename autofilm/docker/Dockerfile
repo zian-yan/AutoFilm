@@ -54,3 +54,11 @@ VOLUME ["/config", "/logs", "/media", "/fonts"]
 WORKDIR /
 
 ENTRYPOINT ["/usr/local/bin/autofilm"]
+
+# 健康检查：面板启用时以 /healthz 为准；面板未启用（端口无人监听）按「进程存活」算健康，
+# 否则所有不开面板的部署都会永久 unhealthy。端口与 web.listen 保持一致时才有意义。
+# MediaWarp 的 phase 只作信息返回，代理起不来不会让容器被反复重启。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD sh -c 'wget -qO- --timeout=3 http://127.0.0.1:8080/healthz >/dev/null 2>&1 && exit 0; \
+               wget -qO- --timeout=3 http://127.0.0.1:8080/ >/dev/null 2>&1 && exit 1; \
+               exit 0'

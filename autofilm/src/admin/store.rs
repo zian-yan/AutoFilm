@@ -42,17 +42,22 @@ struct State<T> {
     config: T,
     version: u64,
     applied_mtime: Option<SystemTime>,
+    /// 与 `applied_mtime` 搭配用于判断「同一秒内被改过」：有些文件系统 mtime 只有 1s
+    /// 粒度，原子重命名写入时两次保存可能落在同一秒，只看 mtime 会漏掉后一次。
+    applied_size: Option<u64>,
 }
 
 impl<T: Persist> Store<T> {
     pub fn new(path: PathBuf, config: T) -> Self {
         let applied_mtime = file_mtime(&path);
+        let applied_size = file_size(&path);
         Self {
             path,
             state: RwLock::new(State {
                 config,
                 version: 1,
                 applied_mtime,
+                applied_size,
             }),
         }
     }
@@ -115,33 +120,38 @@ impl<T: Persist> Store<T> {
             .persist(&self.path)
             .map_err(|err| ApplyError::Write(err.to_string()))?;
         let mtime = file_mtime(&self.path);
+        let size = file_size(&self.path);
 
         state.config = config;
         state.version += 1;
         state.applied_mtime = mtime;
+        state.applied_size = size;
         Ok(state.version)
     }
 
     pub fn adopt(&self, config: T) -> u64 {
         let mtime = file_mtime(&self.path);
+        let size = file_size(&self.path);
 
         let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
         state.config = config;
         state.version += 1;
         state.applied_mtime = mtime;
+        state.applied_size = size;
         state.version
     }
 
     pub fn config_changed_on_disk(&self) -> bool {
-        let current = file_mtime(&self.path);
-        let applied = self
-            .state
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .applied_mtime;
+        let current_mtime = file_mtime(&self.path);
+        let current_size = file_size(&self.path);
+        let (applied_mtime, applied_size) = {
+            let state = self.state.read().unwrap_or_else(|err| err.into_inner());
+            (state.applied_mtime, state.applied_size)
+        };
 
-        match (current, applied) {
-            (Some(current), Some(applied)) => current > applied,
+        match (current_mtime, applied_mtime) {
+            // 时间前进或长度变化都算改过：同秒写入时只有长度能区分。
+            (Some(current), Some(applied)) => current > applied || current_size != applied_size,
             (Some(_), None) => true,
             _ => false,
         }
@@ -149,8 +159,10 @@ impl<T: Persist> Store<T> {
 
     pub fn mark_seen(&self) {
         let mtime = file_mtime(&self.path);
+        let size = file_size(&self.path);
         let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
         state.applied_mtime = mtime;
+        state.applied_size = size;
     }
 }
 
@@ -178,6 +190,10 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok())
+}
+
+fn file_size(path: &Path) -> Option<u64> {
+    fs::metadata(path).ok().map(|meta| meta.len())
 }
 
 #[cfg(test)]
@@ -277,6 +293,30 @@ mod tests {
         assert_eq!(version, 2);
         assert_eq!(store.snapshot().config.listen, "127.0.0.1:9999");
         assert!(!web_path.exists(), "adopt 不应回写文件");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn same_mtime_with_different_length_counts_as_changed() {
+        let dir = temp_dir("size");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        fs::write(&path, "alist: []\n").unwrap();
+        let store = ConfigStore::new(path.clone(), Config::default());
+
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        // 模拟「同一秒内第二次保存」：内容更长，但把 mtime 拨回原值。
+        fs::write(&path, "alist: []\nscheduled: 1\n").unwrap();
+        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(stamp)).unwrap();
+
+        assert!(
+            store.config_changed_on_disk(),
+            "mtime 相同但长度变化时必须判定为已修改"
+        );
+
+        store.mark_seen();
+        assert!(!store.config_changed_on_disk(), "mark_seen 后应回到已同步");
 
         fs::remove_dir_all(&dir).ok();
     }

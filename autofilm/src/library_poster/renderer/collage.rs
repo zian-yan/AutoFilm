@@ -330,7 +330,9 @@ fn wall_left_edge(wall: &[PosterLayer], top: i64, bottom: i64) -> Option<i64> {
             let offset = row as usize * stride;
             let scanned = &raw[offset..offset + stride];
             let first_opaque = scanned
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .position(|pixel| pixel[3] > WALL_ALPHA_THRESHOLD);
             if let Some(x) = first_opaque {
                 let canvas_x = layer.left + x as i64;

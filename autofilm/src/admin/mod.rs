@@ -11,6 +11,7 @@ mod server;
 mod store;
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
@@ -22,7 +23,8 @@ use std::{
 };
 
 pub use auth::AuthConfig;
-use chrono::Local;
+use chrono::{DateTime, Local, Utc};
+use chrono_tz::Tz;
 pub use server::WebHandle;
 pub use store::{ApplyError, ConfigStore, Persist, Snapshot, Store, WebStore};
 use tokio::sync::{mpsc, oneshot};
@@ -118,6 +120,8 @@ pub struct AdminContext {
     auth_cache: RwLock<Arc<AuthConfig>>,
     /// `/api/state` 的脱敏序列化结果，按版本命中。
     state_cache: Mutex<Option<StateSnapshot>>,
+    /// `/api/runtime` 的 next_runs 缓存：cron 解析只在任务变化或上次结果过期时重做。
+    next_runs_cache: Mutex<NextRunsCache>,
     pub schema_json: Arc<str>,
     pub commands: mpsc::Sender<AdminCommand>,
     pub status: Mutex<RuntimeStatus>,
@@ -141,6 +145,19 @@ pub struct StateSnapshot {
     pub web_version: u64,
     pub config_json: Arc<str>,
     pub web_json: Arc<str>,
+}
+
+/// `/api/runtime` 的 next_runs 缓存。
+///
+/// 面板每 3 秒轮询一次，而 `CronParser::parse` + `find_next_occurrence` 是纯 CPU 工作：
+/// 任务数一多，这部分就会占满每次轮询。缓存按「配置版本 + cron 文本 + 是否过期」失效，
+/// 因此任务不变时轮询只剩一次哈希查找。
+#[derive(Default)]
+struct NextRunsCache {
+    /// 缓存对应的业务配置版本；版本变了整表作废。
+    version: u64,
+    /// key（`module:id`）→ (cron 文本, 下次运行时间)。
+    entries: HashMap<String, (String, DateTime<Tz>)>,
 }
 
 impl AdminContext {
@@ -218,35 +235,58 @@ impl AdminContext {
     }
 
     pub fn next_runs_json(&self) -> serde_json::Value {
-        let entries = self.store.with_config(|config| {
-            let mut entries: Vec<(String, Option<String>)> = Vec::new();
+        // 先收集「key + 有效 cron 文本」：空 cron 与 None 在旧实现里也是解析后丢弃，
+        // 提前过滤可以让缓存表只装真正需要算的任务。
+        let entries: Vec<(String, String)> = self.store.with_config(|config| {
+            let mut entries: Vec<(String, String)> = Vec::new();
+            let mut push = |module: &str, id: &str, cron: &Option<String>| {
+                let Some(cron) = cron.as_deref().map(str::trim).filter(|raw| !raw.is_empty())
+                else {
+                    return;
+                };
+                entries.push((format!("{module}:{id}"), cron.to_string()));
+            };
             for task in &config.alist2strm_tasks {
-                entries.push((
-                    format!("{}:{}", schedule::MODULE_ALIST2STRM, task.id),
-                    task.cron.clone(),
-                ));
+                push(schedule::MODULE_ALIST2STRM, &task.id, &task.cron);
             }
             for task in &config.ani2alist_tasks {
-                entries.push((
-                    format!("{}:{}", schedule::MODULE_ANI2ALIST, task.id),
-                    task.cron.clone(),
-                ));
+                push(schedule::MODULE_ANI2ALIST, &task.id, &task.cron);
             }
             for task in &config.library_poster_tasks {
-                entries.push((
-                    format!("{}:{}", schedule::MODULE_LIBRARY_POSTER, task.id),
-                    task.cron.clone(),
-                ));
+                push(schedule::MODULE_LIBRARY_POSTER, &task.id, &task.cron);
             }
             entries
         });
 
+        let version = self.store.version();
+        let now = Utc::now().with_timezone(&self.tz);
+        let mut cache = self
+            .next_runs_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        if cache.version != version {
+            cache.entries.clear();
+            cache.version = version;
+        }
+        // 任务被删除后不能把它的下次运行时间继续挂在响应里。
+        let live: std::collections::HashSet<&str> =
+            entries.iter().map(|(key, _)| key.as_str()).collect();
+        cache.entries.retain(|key, _| live.contains(key.as_str()));
+        drop(live);
+
         let mut map = serde_json::Map::new();
         for (key, cron) in entries {
-            let Some(cron) = cron else { continue };
-            let Some(next) = schedule::next_run_at(&cron, self.tz) else {
+            let next = match cache.entries.get(&key) {
+                // cron 没改且上次算出的时间还没到，直接复用。
+                Some((cached_cron, next)) if cached_cron == &cron && *next > now => Some(*next),
+                _ => schedule::next_run_at(&cron, self.tz),
+            };
+            let Some(next) = next else {
+                cache.entries.remove(&key);
                 continue;
             };
+            cache.entries.insert(key.clone(), (cron, next));
             map.insert(
                 key,
                 serde_json::Value::String(next.format("%Y-%m-%d %H:%M:%S").to_string()),
@@ -268,8 +308,31 @@ impl AdminContext {
         }
         runtime
     }
+
+    /// `/healthz` 的响应体：只读内存状态，不含配置路径、凭据或客户端地址。
+    ///
+    /// 面板首页需要登录，不适合做容器探针；这里刻意做成免认证的极简端点。
+    /// MediaWarp 处于 failed/starting 只作为信息返回，不影响 HTTP 200——
+    /// 否则代理起不来会让编排层不断重启整个容器。
+    pub fn health_json(&self) -> serde_json::Value {
+        let status = match self.status.lock() {
+            Ok(status) => status.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let mediawarp = self.mediawarp.status_json();
+        serde_json::json!({
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
+            "scheduled_count": status.scheduled_count,
+            "started_at": self.started_at,
+            "mediawarp_phase": mediawarp.get("phase").cloned().unwrap_or(serde_json::Value::Null),
+        })
+    }
 }
 
+// 控制命令只在配置变更 / 重启时才发一条，队列深度以个位数计；把大 variant 装箱
+// 只会给所有构造点与匹配点增加解引用噪音，收益不抵成本。
+#[allow(clippy::large_enum_variant)]
 pub enum AdminCommand {
     Apply {
         config: Config,
@@ -363,6 +426,7 @@ impl Runtime {
             sessions,
             auth_cache: RwLock::new(auth_cache),
             state_cache: Mutex::new(None),
+            next_runs_cache: Mutex::new(NextRunsCache::default()),
             schema_json: schema::schema_json(),
             commands: command_tx,
             status: Mutex::new(RuntimeStatus {
@@ -481,7 +545,7 @@ async fn supervise(
                 expected_version,
                 reply,
             } => {
-                let outcome = apply_web(&ctx, web, source, expected_version);
+                let outcome = apply_web(&ctx, web, source, expected_version).await;
                 let _ = reply.send(outcome);
             }
             AdminCommand::MediaWarpRestart { reply } => {
@@ -490,10 +554,10 @@ async fn supervise(
                 let _ = reply.send(outcome.map(|report| report.note));
             }
             AdminCommand::Shutdown { reply } => {
-                if let Some(mut scheduler) = current.take() {
-                    if let Err(err) = scheduler.shutdown().await {
-                        warn!(error = %err, "关闭调度器失败");
-                    }
+                if let Some(mut scheduler) = current.take()
+                    && let Err(err) = scheduler.shutdown().await
+                {
+                    warn!(error = %err, "关闭调度器失败");
                 }
                 let _ = reply.send(());
                 return;
@@ -595,7 +659,16 @@ async fn apply(
     // 面板保存走 CAS：版本比对与写盘在同一临界区内，并发保存只有一个能成功。
     let version = match (source, expected_version) {
         (ReloadSource::Panel, Some(expected)) => {
-            match ctx.store.apply_if_version(config, expected) {
+            // 写盘里有 fs::copy 备份 + sync_all，挂载在 NAS/overlay 上可能是几百毫秒的
+            // 阻塞；放到 blocking 线程池执行，别占着 tokio worker（写锁语义保持不变）。
+            let store = Arc::clone(&ctx.store);
+            let applied =
+                tokio::task::spawn_blocking(move || store.apply_if_version(config, expected))
+                    .await
+                    .unwrap_or_else(|err| {
+                        Err(ApplyError::Write(format!("配置写盘任务失败: {err}")))
+                    });
+            match applied {
                 Ok(version) => version,
                 Err(ApplyError::Conflict(current)) => {
                     warn!(expected, current, "业务配置版本已变化，本次保存被拒绝");
@@ -627,10 +700,10 @@ async fn apply(
 
     ctx.mediawarp.finish().await;
 
-    if let Some(mut previous_scheduler) = current.replace(scheduler) {
-        if let Err(err) = previous_scheduler.shutdown().await {
-            warn!(error = %err, "关闭旧调度器时出错");
-        }
+    if let Some(mut previous_scheduler) = current.replace(scheduler)
+        && let Err(err) = previous_scheduler.shutdown().await
+    {
+        warn!(error = %err, "关闭旧调度器时出错");
     }
 
     {
@@ -704,7 +777,7 @@ enum SaveFailure {
     Message(String),
 }
 
-fn apply_web(
+async fn apply_web(
     ctx: &Arc<AdminContext>,
     web: WebConfig,
     source: ReloadSource,
@@ -781,7 +854,16 @@ fn apply_web(
 
     let saved = match (source, expected_version) {
         (ReloadSource::Panel, Some(expected)) => {
-            match ctx.web_store.apply_if_version(web.clone(), expected) {
+            // 与业务配置同理：web.yaml 也可能落在慢速挂载上，写盘移出 worker 线程。
+            let store = Arc::clone(&ctx.web_store);
+            let pending = web.clone();
+            let applied =
+                tokio::task::spawn_blocking(move || store.apply_if_version(pending, expected))
+                    .await
+                    .unwrap_or_else(|err| {
+                        Err(ApplyError::Write(format!("面板配置写盘任务失败: {err}")))
+                    });
+            match applied {
                 Ok(version) => Ok(version),
                 Err(ApplyError::Conflict(current)) => Err(SaveFailure::Conflict(current)),
                 Err(ApplyError::Write(err)) => {
@@ -1148,6 +1230,7 @@ alist2strm_tasks:
                 String::new(),
             ))),
             state_cache: Mutex::new(None),
+            next_runs_cache: Mutex::new(NextRunsCache::default()),
             schema_json: Arc::from("{}"),
             commands: tx,
             status: Mutex::new(RuntimeStatus::default()),
@@ -1275,6 +1358,124 @@ alist2strm_tasks:
         assert!(
             matches!(outcome, ApplyOutcome::Failed(_)),
             "缺少 base_version 时不得直接采纳: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_runs_cache_reuses_then_recomputes_on_expiry_and_version_bump() {
+        let dir = std::env::temp_dir().join(format!(
+            "autofilm-next-runs-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ctx = test_context(&dir, Config::from_yaml(YAML).unwrap());
+
+        let first = ctx.next_runs_json();
+        assert_eq!(
+            first.as_object().map(serde_json::Map::len),
+            Some(2),
+            "两个任务都应算出下次运行时间: {first}"
+        );
+        {
+            let cache = ctx.next_runs_cache.lock().unwrap();
+            assert_eq!(cache.version, ctx.store.version());
+            assert_eq!(cache.entries.len(), 2, "命中后应缓存全部任务");
+        }
+
+        // 配置没变：直接复用缓存，返回值与首次一致。
+        assert_eq!(ctx.next_runs_json(), first);
+
+        // 把缓存时间改成过去，模拟「上次算出的时间已过」：必须重算成未来时间。
+        {
+            let mut cache = ctx.next_runs_cache.lock().unwrap();
+            let past = Utc::now().with_timezone(&Tz::UTC) - chrono::Duration::seconds(1);
+            for (_, next) in cache.entries.values_mut() {
+                *next = past;
+            }
+        }
+        assert_eq!(ctx.next_runs_json(), first, "同一条 cron 重算结果应一致");
+        {
+            let cache = ctx.next_runs_cache.lock().unwrap();
+            let now = Utc::now().with_timezone(&Tz::UTC);
+            assert!(
+                cache.entries.values().all(|(_, next)| *next > now),
+                "过期项必须被重算成未来时间"
+            );
+        }
+
+        // 配置版本推进（哪怕内容相同）也要作废整表，避免拿旧任务的缓存。
+        ctx.store.adopt(Config::from_yaml(YAML).unwrap());
+        let version = ctx.store.version();
+        assert_eq!(ctx.next_runs_json(), first);
+        let cache = ctx.next_runs_cache.lock().unwrap();
+        assert_eq!(cache.version, version, "缓存应记录新版本");
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn next_runs_cache_drops_tasks_removed_from_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "autofilm-next-runs-prune-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ctx = test_context(&dir, Config::from_yaml(YAML).unwrap());
+        assert_eq!(
+            ctx.next_runs_json().as_object().map(serde_json::Map::len),
+            Some(2)
+        );
+
+        let mut trimmed = Config::from_yaml(YAML).unwrap();
+        trimmed.alist2strm_tasks.truncate(1);
+        ctx.store.adopt(trimmed);
+
+        let after = ctx.next_runs_json();
+        assert_eq!(after.as_object().map(serde_json::Map::len), Some(1));
+        let cache = ctx.next_runs_cache.lock().unwrap();
+        assert_eq!(cache.entries.len(), 1, "已删除的任务不能残留在缓存里");
+    }
+
+    #[tokio::test]
+    async fn state_payload_omits_runtime_and_carries_version_etag() {
+        let dir = std::env::temp_dir().join(format!(
+            "autofilm-state-payload-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ctx = test_context(&dir, Config::from_yaml(YAML).unwrap());
+
+        let response = crate::admin::router::config::state_handler(&ctx);
+        let body = String::from_utf8(response.body.clone()).expect("payload 应是 UTF-8");
+        assert!(
+            !body.contains("\"runtime\":"),
+            "首屏 payload 不应再带 runtime: {body}"
+        );
+        assert!(body.contains("\"schema\":"), "schema 必须保留: {body}");
+
+        let etag = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            .map(|(_, value)| value.clone())
+            .expect("应带 ETag");
+        assert_eq!(
+            etag,
+            format!("\"v{}-{}\"", ctx.store.version(), ctx.web_store.version()),
+            "ETag 应由两份配置版本组成"
+        );
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("cache-control")
+                    && value.contains("no-cache")),
+            "必须允许缓存但每次回源校验，否则条件请求不会发生"
         );
     }
 }

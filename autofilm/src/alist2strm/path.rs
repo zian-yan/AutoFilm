@@ -59,6 +59,9 @@ pub fn download_url(server_url: &str, base_path: &str, full_path: &str, sign: &s
     url
 }
 
+// 路径推导需要同时拿到远端路径、扫描根、输出根与两部分扩展名集合；
+// 拆成结构体只是把同一批参数换个位置，调用点反而更绕。
+#[allow(clippy::too_many_arguments)]
 pub fn local_path(
     full_path: &str,
     name: &str,

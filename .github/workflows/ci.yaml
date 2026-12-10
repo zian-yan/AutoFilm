@@ -1,13 +1,14 @@
 name: Continuous Integration
 
-# 只在发布新版本（推 `v*.*.*` tag）时跑，日常推送到分支不再触发。
-# 需要这道闸门的是「要发出去的东西」，而现在发布只产出 Docker 镜像，
-# 因此测试平台与镜像平台一一对应，不再为不发布的 macOS / Windows 付构建成本。
-# 日常改动本地跑 `cargo +nightly fmt --check` 与 `cargo test --locked --lib` 即可。
+# 触发规则：
+# - 推送 `v*.*.*` tag：发布闸门，覆盖镜像实际使用的两个平台（amd64 + arm64）；
+# - 拉取请求与手动触发：只跑 linux/amd64，够挡住绝大多数问题，不额外占用 arm runner；
+# - 日常本地仍可只跑 `cargo +nightly fmt --check` 与 `cargo test --locked --lib`。
 on:
   push:
     tags:
       - "v*.*.*"
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -15,17 +16,8 @@ permissions:
 
 jobs:
   test:
-    name: Unit Testing (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        # 与发布镜像的平台保持一致：linux/amd64 对应 ubuntu-latest，
-        # linux/arm64 对应 ubuntu-24.04-arm（GitHub 原生 arm64 runner，不用 QEMU）。
-        # 如需验证非发布平台，临时在本列表补一行（或本地跑 cargo test），
-        # 不要长期保留，否则等于又回到全平台构建。
-        os:
-          - ubuntu-latest
-          - ubuntu-24.04-arm
+    name: Unit Testing (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Clone Repository
@@ -59,19 +51,126 @@ jobs:
         working-directory: autofilm
         run: cargo test --locked --manifest-path alist-client-rs/Cargo.toml
 
+  # arm64 只在发布 tag 上验证：镜像会同时产出 amd64 / arm64，发布前两个平台都要过测试；
+  # PR 与手动触发跑上面的 ubuntu-latest 即可，避免为日常改动支付 arm runner 成本。
+  test-arm:
+    name: Unit Testing (ubuntu-24.04-arm)
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Clone Repository
+        uses: actions/checkout@v6
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' autofilm/rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            autofilm -> autofilm/target
+            autofilm/alist-client-rs -> autofilm/alist-client-rs/target
+
+      - name: Test AutoFilm
+        working-directory: autofilm
+        run: cargo test --locked
+
+      - name: Test Alist Client
+        working-directory: autofilm
+        run: cargo test --locked --manifest-path alist-client-rs/Cargo.toml
+
   fmt-check:
-    name: Rust Code Linting
+    name: Rust Format Check
     runs-on: ubuntu-latest
 
     steps:
       - name: Clone Repository
         uses: actions/checkout@v6
 
+      # rustfmt.toml 使用 group_imports / imports_granularity 等 nightly 选项，
+      # 因此 fmt 必须用 nightly。这里固定到具体日期而不是 `@nightly`：
+      # let-chain 等语法在不同 nightly 之间换过排版，浮动版本会让格式检查无故变红。
+      # 升级时同步跑一次 `cargo +<新日期> fmt` 并提交格式 diff。
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-11-13
           components: rustfmt
 
       - name: Rust Format Check
         working-directory: autofilm
-        run: cargo +nightly fmt --check
+        run: cargo +nightly-2026-11-13 fmt --check
+
+  clippy:
+    name: Rust Clippy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone Repository
+        uses: actions/checkout@v6
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' autofilm/rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: clippy
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            autofilm -> autofilm/target
+
+      # 存量告警已清零，直接以 -D warnings 阻断：新增告警会在 PR 上失败。
+      - name: Clippy AutoFilm
+        working-directory: autofilm
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Clippy Alist Client
+        working-directory: autofilm
+        run: cargo clippy --all-targets --locked --manifest-path alist-client-rs/Cargo.toml -- -D warnings
+
+  audit:
+    name: Dependency Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo-audit binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-${{ hashFiles('autofilm/Cargo.lock', 'autofilm/alist-client-rs/Cargo.lock') }}
+          restore-keys: cargo-audit-${{ runner.os }}-
+
+      - name: Install cargo-audit
+        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
+
+      # 只审计本仓库真正参与构建的两个 lockfile；RUSTSEC 有已知公告时这里会失败。
+      - name: Audit AutoFilm
+        working-directory: autofilm
+        run: cargo audit --file Cargo.lock
+
+      - name: Audit Alist Client
+        working-directory: autofilm
+        run: cargo audit --file alist-client-rs/Cargo.lock

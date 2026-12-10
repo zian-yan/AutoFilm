@@ -13,7 +13,7 @@ use crate::{
     web_config::WebConfig,
 };
 
-pub(super) fn state_handler(ctx: &AdminContext) -> Response {
+pub(crate) fn state_handler(ctx: &AdminContext) -> Response {
     // 脱敏配置与 schema 都按版本缓存、直接拼接已序列化文本：轮询路径不再做整份
     // 配置深拷贝与全量序列化。
     let snapshot = match ctx.state_snapshot() {
@@ -38,17 +38,26 @@ pub(super) fn state_handler(ctx: &AdminContext) -> Response {
         "started_at": ctx.started_at.clone(),
     });
 
+    // 首屏只回配置与 schema：`runtime` 由 `/api/runtime` 承担（前端本就在轮询它），
+    // 因此这里不再包含 next_runs 这类几乎每次都在变的字段。
     let body = format!(
-        "{{\"app\":{app},\"version\":{},\"config\":{},\"web_version\":{},\"web\":{},\"runtime\":{},\"schema\":{}}}",
+        "{{\"app\":{app},\"version\":{},\"config\":{},\"web_version\":{},\"web\":{},\"schema\":{}}}",
         snapshot.version,
         snapshot.config_json,
         snapshot.web_version,
         snapshot.web_json,
-        ctx.runtime_json(),
         ctx.schema_json,
     );
 
+    // 版本号就是天然的内容指纹：配置没变时浏览器带 If-None-Match 回源可直接 304。
+    // 必须配 `private, no-cache`（可缓存但每次回源校验）——默认的 no-store 会让浏览器
+    // 根本不保存响应，条件请求就永远不会发生。
     Response::new(200, "application/json; charset=utf-8", body)
+        .with_etag(format!(
+            "\"v{}-{}\"",
+            snapshot.version, snapshot.web_version
+        ))
+        .with_header("Cache-Control", "private, no-cache")
 }
 
 pub(super) fn runtime_handler(ctx: &AdminContext) -> Response {
@@ -63,7 +72,7 @@ pub(super) fn runtime_handler(ctx: &AdminContext) -> Response {
 }
 
 pub(super) fn config_yaml_handler(ctx: &AdminContext) -> Response {
-    match serde_yaml::to_string(&ctx.store.snapshot().config.masked()) {
+    match serde_yaml_ng::to_string(&ctx.store.snapshot().config.masked()) {
         Ok(yaml) => {
             let mut text = String::from(
                 "# 敏感字段已在导出时替换为占位符（密码 / 令牌 / API Key），\n\
@@ -77,7 +86,7 @@ pub(super) fn config_yaml_handler(ctx: &AdminContext) -> Response {
 }
 
 pub(super) fn web_yaml_handler(ctx: &AdminContext) -> Response {
-    match serde_yaml::to_string(&ctx.web_store.snapshot().config.masked()) {
+    match serde_yaml_ng::to_string(&ctx.web_store.snapshot().config.masked()) {
         Ok(yaml) => Response::new(200, "text/yaml; charset=utf-8", yaml),
         Err(err) => Response::text(500, format!("序列化面板配置失败: {err}")),
     }

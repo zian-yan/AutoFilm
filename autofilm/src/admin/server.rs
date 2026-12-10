@@ -1,41 +1,52 @@
 use std::{
-    io,
+    io::{self, Read},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
-    thread::JoinHandle,
     time::Duration,
 };
 
+use tokio::net::{TcpListener as AsyncListener, TcpStream as AsyncStream};
 use tracing::{error, info, warn};
 
 use crate::admin::{AdminContext, http, router};
 
 const MAX_CONNECTIONS: usize = 32;
-const ACCEPT_INTERVAL: Duration = Duration::from_millis(5);
 /// 单连接最多处理多少个请求，防止 keep-alive 被无限复用。
 const MAX_KEEP_ALIVE_REQUESTS: usize = 100;
 /// 首请求读取上限；与 `http::REQUEST_DEADLINE` 对齐，避免读超时先于死线触发。
-const READ_TIMEOUT: Duration = std::time::Duration::from_secs(20);
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// 长事务（MediaWarp 重启 + 健康检查）最多等 45 秒，写超时必须更大。
 const WRITE_TIMEOUT: Duration = Duration::from_secs(70);
-/// keep-alive 空闲等待：比首请求短，避免闲连接长期占住工作线程。
+/// keep-alive 空闲等待：比首请求短，避免闲连接长期占住 blocking 线程。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// accept 持续报错时的退避，避免把 CPU 打满。
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
 
 pub struct WebHandle {
     pub listen: String,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl WebHandle {
+    /// 停止 accept 循环。
+    ///
+    /// 这里**不等待**端口释放：面板换监听地址时，新 listener 已经在
+    /// `apply_web` 里先绑定好了（同地址只会走 Keep 分支，不会重启），
+    /// 因此没有「先关旧再绑同一个端口」的时序问题。同步等待反而会在
+    /// 单核容器上把唯一的 async worker 卡住（实测多出 2 秒）。
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(task) = self.task.take() {
+            task.abort();
         }
+    }
+}
+
+impl Drop for WebHandle {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -73,71 +84,108 @@ pub fn serve(
         .local_addr()
         .map_err(|err| format!("读取 Web 面板监听地址失败: {err}"))?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = stop.clone();
-    let thread = std::thread::Builder::new()
-        .name("autofilm-web".to_string())
-        .spawn(move || accept_loop(listener, addr, ctx, thread_stop))
-        .map_err(|err| format!("启动 Web 面板线程失败: {err}"))?;
+    // accept 循环改成 async 任务：不再用 5ms 轮询 std listener，也不会因为
+    // accept 线程被阻塞而拖慢新连接。连接处理仍是阻塞实现，放到 blocking 池执行。
+    let handle = tokio::runtime::Handle::try_current()
+        .map_err(|_| "Web 管理面板需要在 Tokio 运行时内启动".to_string())?;
+
+    let task = handle.spawn(accept_loop(listener, addr, ctx));
 
     Ok(WebHandle {
         listen,
-        stop,
-        thread: Some(thread),
+        task: Some(task),
     })
 }
 
-fn accept_loop(
-    listener: TcpListener,
-    addr: SocketAddr,
-    ctx: Arc<AdminContext>,
-    stop: Arc<AtomicBool>,
-) {
+/// 连接计数守卫：无论处理函数正常返回还是 panic，都会把名额还回去。
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn accept_loop(listener: TcpListener, addr: SocketAddr, ctx: Arc<AdminContext>) {
+    let listener = match AsyncListener::from_std(listener) {
+        Ok(listener) => listener,
+        Err(err) => {
+            error!(error = %err, "Web 面板监听句柄转异步失败");
+            return;
+        }
+    };
+
     let active = Arc::new(AtomicUsize::new(0));
     info!(listen = %addr, "Web 管理面板开始监听");
 
-    while !stop.load(Ordering::Relaxed) {
-        match listener.accept() {
+    // 退出由 `WebHandle::stop` 的 abort 完成：abort 会 drop 掉这个 future，
+    // listener 随之关闭。这里不额外维护关闭信号，避免 stop 阻塞 runtime。
+    loop {
+        match listener.accept().await {
             Ok((stream, peer)) => {
                 if !try_reserve(&active) {
-                    // 打满时不能在 accept 线程里同步写 503：慢客户端会把整个 accept
-                    // 循环卡住，连「拒绝」都发不出去。
-                    std::thread::spawn(move || {
-                        let mut stream = stream;
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                        let _ = http::Response::text(503, "服务繁忙，请稍后重试")
-                            .write_to(&mut stream, false);
-                    });
+                    // 打满时不能在 accept 循环里同步写 503：慢客户端会把
+                    // 后续连接一起堵住。
+                    reject_busy(stream);
                     continue;
                 }
-
-                let ctx = ctx.clone();
-                let counter = active.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("autofilm-web-conn".to_string())
-                    .spawn(move || {
-                        if let Err(err) = handle_connection(stream, peer, &ctx) {
-                            warn!(peer = %peer, error = %err, "Web 请求处理失败");
-                        }
-                        counter.fetch_sub(1, Ordering::AcqRel);
-                    });
-
-                if let Err(err) = spawned {
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    error!(error = %err, "创建 Web 连接处理线程失败");
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(ACCEPT_INTERVAL);
+                let guard = ActiveGuard(active.clone());
+                spawn_connection(stream, peer, ctx.clone(), guard);
             }
             Err(err) => {
                 warn!(error = %err, "Web 面板接受连接失败");
-                std::thread::sleep(Duration::from_millis(200));
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
             }
         }
     }
+}
 
-    info!("Web 管理面板已停止监听");
+/// 连接处理是同步实现（基于 std TcpStream 的读超时与 keep-alive），
+/// 放进 blocking 池执行，不会占用 async worker。
+fn spawn_connection(
+    stream: AsyncStream,
+    peer: SocketAddr,
+    ctx: Arc<AdminContext>,
+    guard: ActiveGuard,
+) {
+    let stream = match stream.into_std() {
+        Ok(stream) => stream,
+        Err(err) => {
+            warn!(peer = %peer, error = %err, "Web 连接转为阻塞句柄失败");
+            return;
+        }
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        if let Err(err) = handle_connection(stream, peer, &ctx) {
+            warn!(peer = %peer, error = %err, "Web 请求处理失败");
+        }
+    });
+}
+
+fn reject_busy(stream: AsyncStream) {
+    let Ok(mut stream) = stream.into_std() else {
+        return;
+    };
+    tokio::task::spawn_blocking(move || {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        // 先把已到达的请求读掉：带着未读数据关闭连接会触发 RST，
+        // 客户端会看到「连接被重置」而不是 503，等于「服务繁忙」这层提示失效。
+        let mut scratch = [0u8; 4096];
+        let mut drained = 0usize;
+        while drained < 16 * 1024 {
+            match stream.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => drained += read,
+            }
+        }
+        let _ = http::Response::text(503, "服务繁忙，请稍后重试").write_to(&mut stream, false);
+        // 半关闭写端并短暂等对端读完，进一步避免 RST 把响应吞掉。
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        std::thread::sleep(Duration::from_millis(20));
+    });
 }
 
 fn try_reserve(active: &AtomicUsize) -> bool {

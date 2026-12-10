@@ -128,13 +128,13 @@ impl Client {
             .await?;
         let response = Self::success(response).await?;
 
-        if let Some(length) = response.content_length() {
-            if length > MAX_IMAGE_BYTES {
-                return Err(Error::ImageTooLarge {
-                    size: length,
-                    limit: MAX_IMAGE_BYTES,
-                });
-            }
+        if let Some(length) = response.content_length()
+            && length > MAX_IMAGE_BYTES
+        {
+            return Err(Error::ImageTooLarge {
+                size: length,
+                limit: MAX_IMAGE_BYTES,
+            });
         }
 
         let mut body = Vec::new();

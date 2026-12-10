@@ -10,7 +10,9 @@
 //! - [`fields`]：请求体字段读取
 
 mod auth;
-mod config;
+// `state_handler` 的返回结构（首屏 payload 不含 runtime、ETag 由版本拼成）由
+// admin::tests 直接断言，因此该子模块对 crate 内可见。
+pub(super) mod config;
 mod fields;
 mod mediawarp;
 mod plugins;
@@ -79,6 +81,12 @@ pub fn dispatch(ctx: &AdminContext, request: &Request) -> Response {
             ),
             "theme.js",
         );
+    }
+
+    // 免认证健康检查：必须在认证分支之前处理，否则容器探针拿不到 200。
+    // 只回内存状态，不含路径/凭据/客户端地址。
+    if request.method == "GET" && request.path == "/healthz" {
+        return Response::json(200, &ctx.health_json());
     }
 
     if auth.enabled() {
@@ -153,9 +161,11 @@ pub fn dispatch(ctx: &AdminContext, request: &Request) -> Response {
 }
 
 /// 给静态资源打 ETag，并允许浏览器带 `If-None-Match` 回源校验（命中即 304）。
+/// 同时挂上启动期算好的 gzip 字节，命中 `Accept-Encoding: gzip` 时不用现压。
 fn static_asset(response: Response, name: &str) -> Response {
     response
         .with_etag(assets::etag(name))
+        .with_precompressed(assets::gzip(name))
         .with_header("Cache-Control", "no-cache")
 }
 

@@ -25,4 +25,13 @@ services:
     ports:
       - "9000:9000" # MediaWarp 反向代理（端口需与面板 mediawarp.port 一致）
     # - "8080:8080" # AutoFilm Web 管理面板（按需放开）
+    #
+    # 非 root 运行（可选加固）：镜像默认以 root 启动，直接改成普通用户会导致
+    # 已有 root 所属的 bind mount 无法写入 /config。确实需要时：
+    #   1) 宿主机执行 chown -R 10001:10001 ./config ./logs ./media ./fonts
+    #   2) 取消下面这行注释
+    # user: "10001:10001"
+    #
+    # 健康检查已写在镜像里（面板启用时探测 /healthz，未启用时按进程存活判定）；
+    # 探针端口固定为 8080，若改了 web.listen 请同步调整 Dockerfile 的 HEALTHCHECK。
 

@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn parses_library_poster_task() {
-        let config: Config = serde_yaml::from_str(
+        let config: Config = serde_yaml_ng::from_str(
             r#"
 id: 媒体库海报
 server: 我的Jellyfin

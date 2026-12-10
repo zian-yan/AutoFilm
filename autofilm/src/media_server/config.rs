@@ -36,7 +36,7 @@ mod tests {
 
     #[test]
     fn parses_media_server_config() {
-        let config: Config = serde_yaml::from_str(
+        let config: Config = serde_yaml_ng::from_str(
             r#"
 id: 我的Jellyfin
 kind: jellyfin

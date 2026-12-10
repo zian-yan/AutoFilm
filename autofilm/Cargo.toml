@@ -10,7 +10,8 @@ description = "一个为Emby、Jellyfin提供生成strm、动漫追番、绘制�
 clap = { version = "4.6.4", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-serde_yaml = "0.9.34"
+# serde_yaml 0.9 已停止维护（上游标记 deprecated）；serde_yaml_ng 是 API 兼容的维护分支。
+serde_yaml_ng = "0.10.0"
 alist = { package = "alist-client-rs", path = "alist-client-rs" }
 ab_glyph = "0.2.32"
 base64 = "0.23.1"
@@ -21,13 +22,16 @@ filetime = "0.2.29"
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3.33"
 iana-time-zone = "0.1"
+# 只保留实际用到的格式：LibraryPoster 读写 PNG，AList 图片过滤覆盖 jpg/jpeg/webp
+# （见 src/extensions.rs 的 IMAGE_EXTS）。gif 未使用，不编译对应解码器。
 image = { version = "0.25.8", default-features = false, features = [
-    "gif",
     "jpeg",
     "png",
     "webp",
 ] }
-imageproc = "0.27.0"
+# 关闭默认 feature：默认会打开 image/default（重新引入 gif/avif/exr 等全部格式）
+# 以及未使用的 rayon / fft。当前只用到 drawing（文本，需 text）与 geometric_transformations。
+imageproc = { version = "0.27.0", default-features = false, features = ["text"] }
 rand = "0.10.3"
 regex = "1.13.1"
 # 会话凭据指纹：PBKDF2-HMAC-SHA256 + 恒时摘要比较（rustls 已依赖同一版本，不引入新代码树）。
@@ -76,6 +80,10 @@ lto = "fat"
 # 3: 性能优先
 # "s": 体积优先
 # "z": 极致体积优先
-opt-level = 3
+# 实测（Linux musl / Windows 同量级）：opt-level=3 为 15.3MB，改 "s" 后 11.1MB（-27%）。
+# 本项目的 CPU 密集路径只有 LibraryPoster 渲染，且是定时任务，体积收益更划算。
+# 若还想要更小的二进制可临时 `CARGO_PROFILE_RELEASE_PANIC=abort`（再省约 19%），
+# 但那会把「单个任务 panic」升级成「整个进程退出」，默认不开。
+opt-level = "s"
 # 在编译产物中自动剥离（Strip）调试信息和符号表
 strip = "symbols"

@@ -110,9 +110,16 @@ pub(super) fn task_log_handler(request: &Request) -> Response {
     }
 
     let key = crate::task_log::task_key(&module, &id);
-    let lines = crate::task_log::get()
-        .map(|store| store.read(&key))
-        .unwrap_or_default();
+    // since 缺省（首次打开弹窗）时后端回整段并置 reset，前端据此整体重绘。
+    let since = body.get("since").and_then(serde_json::Value::as_u64);
+    let slice = crate::task_log::get()
+        .map(|store| store.read_since(&key, since))
+        .unwrap_or_else(|| crate::task_log::LogSlice {
+            lines: Vec::new(),
+            base_seq: 0,
+            next_seq: 0,
+            reset: true,
+        });
     let running = crate::schedule::running_tasks()
         .iter()
         .any(|item| item == &key);
@@ -121,7 +128,10 @@ pub(super) fn task_log_handler(request: &Request) -> Response {
         200,
         &json!({
             "key": key,
-            "lines": lines,
+            "lines": slice.lines,
+            "base_seq": slice.base_seq,
+            "next_seq": slice.next_seq,
+            "reset": slice.reset,
             "running": running,
             "limit": crate::task_log::MAX_LINES,
         }),
