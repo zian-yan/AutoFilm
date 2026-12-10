@@ -1,7 +1,8 @@
 'use strict';
 
+import { button, element, icon, iconButton } from './util.js';
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
+
 const THEME_KEY = 'autofilm-theme';
 const POLL_INTERVAL = 3000;
 const TASK_LOG_POLL_INTERVAL = 500;
@@ -78,13 +79,6 @@ function findPlugin(id) {
 
 const byId = (id) => document.getElementById(id);
 
-function element(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
-}
-
 function deepClone(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -114,69 +108,66 @@ function fieldPath(section, index, key) {
 }
 
 
-const ICON_PATHS = {
-  play: ['M8.5 5.6v12.8L19 12z'],
-  pencil: ['M4 20h4l10.4-10.4-4-4L4 16v4z', 'M14.4 5.6l4 4'],
-  trash: ['M4 7h16', 'M9 7V4.6h6V7', 'M6.6 7l1 12.4h8.8l1-12.4', 'M10 11v5.4', 'M14 11v5.4'],
-  plus: ['M12 5v14', 'M5 12h14'],
-  bolt: ['M13.2 3 5.5 14h5l-1 7 8-11h-5l.7-7z'],
-  refresh: ['M20 12a8 8 0 1 1-2.5-5.8', 'M19.6 4.2v5h-5'],
-  save: ['M5 4.6h11l3.4 3.4v11.4H5z', 'M8.6 4.6v5h6v-5', 'M8.6 19.4v-5.2h6.8v5.2'],
-  sun: [
-    'M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8z',
-    'M12 3v2',
-    'M12 19v2',
-    'M3 12h2',
-    'M19 12h2',
-    'M5.6 5.6 7 7',
-    'M17 17l1.4 1.4',
-    'M18.4 5.6 17 7',
-    'M7 17l-1.4 1.4',
-  ],
-  moon: ['M20 14.2A8.2 8.2 0 0 1 9.8 4a8.2 8.2 0 1 0 10.2 10.2z'],
-  check: ['M5 12.5l4.5 4.5L19 7'],
-  'chevron-up': ['M6 14.5l6-6 6 6'],
-  'chevron-down': ['M6 9.5l6 6 6-6'],
-  chevron: ['M9 6l6 6-6 6'],
-  folder: ['M3.5 6.5h6.2l2 2.5h8.8v10h-17z'],
-  home: ['M4 11.5 12 4.5l8 7', 'M6.5 10v9.5h11V10'],
-  search: ['M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z', 'M15.8 15.8 20 20'],
-  alert: ['M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z', 'M12 8v5', 'M12 16.3v.1'],
-  'file-text': ['M7 3.5h7l4 4v13H7z', 'M14 3.5v4h4', 'M10 12h6', 'M10 15.5h6'],
-  terminal: ['M4 5.5h16v13H4z', 'M7.5 10l2.5 2-2.5 2', 'M12.5 14h4'],
-  close: ['M6 6l12 12', 'M18 6 6 18'],
-  copy: ['M9.5 9.5h9v9h-9z', 'M5.5 15.5v-9h9'],
-  logout: ['M14 4.5H5.5v15H14', 'M11.5 12h9', 'M17.5 8.5 21 12l-3.5 3.5'],
-  back: ['M15 5l-7 7 7 7', 'M8 12h12'],
-};
 
-function icon(name, extraClass) {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('class', extraClass ? `icon ${extraClass}` : 'icon');
-  svg.setAttribute('aria-hidden', 'true');
-  for (const d of ICON_PATHS[name] || []) {
-    const path = document.createElementNS(SVG_NS, 'path');
-    path.setAttribute('d', d);
-    svg.appendChild(path);
+// 弹窗的无障碍语义与焦点管理。
+// 六个弹窗各自手写过挂载逻辑，这里统一补上 role/aria-modal/焦点陷阱/关闭回焦，
+// 避免「键盘用户 Tab 进到遮罩后面的侧栏」这类问题。
+const dialogOpeners = new WeakMap();
+let dialogSeq = 0;
+
+function setupDialog(mask, modal) {
+  const title = modal.querySelector('.modal-title');
+  if (title) {
+    if (!title.id) {
+      dialogSeq += 1;
+      title.id = `dialog-title-${dialogSeq}`;
+    }
+    modal.setAttribute('aria-labelledby', title.id);
   }
-  return svg;
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  if (!modal.hasAttribute('tabindex')) modal.tabIndex = -1;
+
+  dialogOpeners.set(mask, document.activeElement);
+
+  const focusables = () =>
+    Array.from(
+      modal.querySelectorAll(
+        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((node) => !node.disabled && node.getClientRects().length > 0);
+
+  // 节点刚挂到 body，某些浏览器此帧还判定为不可见，延后一帧再聚焦。
+  const initial = focusables()[0] || modal;
+  window.requestAnimationFrame(() => {
+    if (document.contains(modal)) initial.focus({ preventScroll: true });
+  });
+
+  mask.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const items = focusables();
+    if (!items.length) {
+      event.preventDefault();
+      modal.focus();
+      return;
+    }
+    const head = items[0];
+    const tail = items[items.length - 1];
+    if (event.shiftKey && (document.activeElement === head || document.activeElement === modal)) {
+      event.preventDefault();
+      tail.focus();
+    } else if (!event.shiftKey && document.activeElement === tail) {
+      event.preventDefault();
+      head.focus();
+    }
+  });
 }
 
-function button(className, label, iconName, onClick) {
-  const node = element('button', className);
-  node.type = 'button';
-  if (iconName) node.appendChild(icon(iconName, 'icon-sm'));
-  if (label) node.appendChild(document.createTextNode(label));
-  if (onClick) node.addEventListener('click', onClick);
-  return node;
-}
-
-function iconButton(className, iconName, title, onClick) {
-  const node = button(`icon-btn ${className}`, null, iconName, onClick);
-  node.title = title;
-  node.setAttribute('aria-label', title);
-  return node;
+function teardownDialog(mask) {
+  const opener = dialogOpeners.get(mask);
+  if (opener && typeof opener.focus === 'function' && document.contains(opener)) {
+    opener.focus({ preventScroll: true });
+  }
 }
 
 
@@ -374,174 +365,172 @@ function redirectIfUnauthorized(response) {
   return true;
 }
 
+const DEFAULT_REQUEST_TIMEOUT = 20000;
+// 保存要等配置内核应用（MediaWarp 重启最长 45s + 健康检查），客户端超时留出余量，
+// 否则用户看到「保存失败」时配置其实已经写入并重启成功了。
+const SAVE_REQUEST_TIMEOUT = 90000;
+
+/**
+ * 统一的 JSON 请求：超时、外部取消与错误归一化只在这里做一次。
+ * 超时抛 TimeoutError 而不是 AbortError，调用方才能区分「用户关掉弹窗」与「服务端太慢」。
+ */
+async function fetchJson(path, options = {}) {
+  const {
+    method = 'GET',
+    body,
+    timeout = DEFAULT_REQUEST_TIMEOUT,
+    signal: externalSignal,
+    headers,
+    // 只有 /api/state 走条件请求（ETag → 304）；其余一律绕过缓存。
+    cache = 'no-store',
+  } = options;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer =
+    timeout > 0
+      ? window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeout)
+      : null;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  try {
+    const response = await fetch(path, {
+      method,
+      headers: {
+        Accept: 'application/json',
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(headers || {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache,
+      signal: controller.signal,
+    });
+    if (redirectIfUnauthorized(response)) return { response, data: {} };
+    const data = await response.json().catch(() => ({}));
+    return { response, data };
+  } catch (err) {
+    if (timedOut) {
+      const timeoutError = new Error(`请求超时（${Math.round(timeout / 1000)} 秒未响应）`);
+      timeoutError.name = 'TimeoutError';
+      throw timeoutError;
+    }
+    throw err;
+  } finally {
+    if (timer != null) window.clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 async function requestState() {
-  const response = await fetch('/api/state', {
-    headers: { Accept: 'application/json' },
-    cache: 'no-store',
-  });
-  if (redirectIfUnauthorized(response)) throw new Error('登录状态已失效，正在跳转到登录页…');
+  const { response, data } = await fetchJson('/api/state', { cache: 'no-cache' });
   if (!response.ok) throw new Error(`加载面板数据失败（HTTP ${response.status}）`);
-  return response.json();
+  if (!data || typeof data !== 'object' || !data.schema) {
+    throw new Error('面板数据格式异常，请刷新页面重试');
+  }
+  return data;
 }
 
 async function requestSave(payload) {
-  const response = await fetch('/api/config', {
+  return fetchJson('/api/config', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
-    body: JSON.stringify(payload),
+    body: payload,
+    timeout: SAVE_REQUEST_TIMEOUT,
+    headers: { 'X-AutoFilm-Request': '1' },
   });
-  if (redirectIfUnauthorized(response)) return { response, data: {} };
-  const data = await response.json().catch(() => ({}));
-  return { response, data };
 }
 
 async function requestSaveWeb(payload) {
-  const response = await fetch('/api/web', {
+  return fetchJson('/api/web', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
-    body: JSON.stringify(payload),
+    body: payload,
+    timeout: SAVE_REQUEST_TIMEOUT,
+    headers: { 'X-AutoFilm-Request': '1' },
   });
-  if (redirectIfUnauthorized(response)) return { response, data: {} };
-  const data = await response.json().catch(() => ({}));
-  return { response, data };
 }
 
 async function requestMediaWarpPreview() {
-  const response = await fetch('/api/mediawarp/preview', {
-    headers: { Accept: 'application/json' },
-    cache: 'no-store',
-  });
-  if (redirectIfUnauthorized(response)) return { response, data: {} };
-  const data = await response.json().catch(() => ({}));
-  return { response, data };
+  return fetchJson('/api/mediawarp/preview');
 }
 
 async function requestMediaWarpAction(action) {
-  const response = await fetch(`/api/mediawarp/${action}`, {
+  return fetchJson(`/api/mediawarp/${action}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
-    body: '{}',
-    cache: 'no-store',
+    body: {},
+    timeout: SAVE_REQUEST_TIMEOUT,
+    headers: { 'X-AutoFilm-Request': '1' },
   });
-  if (redirectIfUnauthorized(response)) return { response, data: {} };
-  const data = await response.json().catch(() => ({}));
-  return { response, data };
 }
 
 async function requestRun(module, id) {
-  const response = await fetch('/api/run', {
+  return fetchJson('/api/run', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
-    body: JSON.stringify({ module, id }),
+    body: { module, id },
+    headers: { 'X-AutoFilm-Request': '1' },
   });
-  if (redirectIfUnauthorized(response)) return { response, data: {} };
-  const data = await response.json().catch(() => ({}));
-  return { response, data };
 }
 
 async function requestRunAll(module) {
-  const response = await fetch('/api/run-all', {
+  return fetchJson('/api/run-all', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
-    body: JSON.stringify({ module }),
+    body: { module },
+    headers: { 'X-AutoFilm-Request': '1' },
   });
-  if (redirectIfUnauthorized(response)) return { response, data: {} };
-  const data = await response.json().catch(() => ({}));
-  return { response, data };
 }
 
-async function requestTaskLog(module, id, externalSignal) {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), TASK_LOG_TIMEOUT);
-  const onExternalAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) controller.abort();
-    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-  }
-  try {
-    const response = await fetch('/api/task-log', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
-      body: JSON.stringify({ module, id }),
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    if (redirectIfUnauthorized(response)) return { response, data: {} };
-    const data = await response.json().catch(() => ({}));
-    return { response, data };
-  } finally {
-    window.clearTimeout(timer);
-    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
-  }
+async function requestTaskLog(module, id, externalSignal, since) {
+  return fetchJson('/api/task-log', {
+    method: 'POST',
+    body: since == null ? { module, id } : { module, id, since },
+    timeout: TASK_LOG_TIMEOUT,
+    signal: externalSignal,
+    headers: { 'X-AutoFilm-Request': '1' },
+  });
 }
 
-async function requestMediaWarpLog(source, externalSignal) {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), TASK_LOG_TIMEOUT);
-  const onExternalAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) controller.abort();
-    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-  }
-  try {
-    const response = await fetch('/api/mediawarp/log', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
-      body: JSON.stringify({ source }),
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    if (redirectIfUnauthorized(response)) return { response, data: {} };
-    const data = await response.json().catch(() => ({}));
-    return { response, data };
-  } finally {
-    window.clearTimeout(timer);
-    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
-  }
+async function requestMediaWarpLog(source, externalSignal, since) {
+  return fetchJson('/api/mediawarp/log', {
+    method: 'POST',
+    body: since == null ? { source } : { source, since },
+    timeout: TASK_LOG_TIMEOUT,
+    signal: externalSignal,
+    headers: { 'X-AutoFilm-Request': '1' },
+  });
 }
 
 
 async function requestPlugins() {
-  const response = await fetch('/api/plugins', {
-    headers: { Accept: 'application/json' },
-    cache: 'no-store',
-  });
-  if (redirectIfUnauthorized(response)) throw new Error('登录状态已失效，正在跳转到登录页…');
+  const { response, data } = await fetchJson('/api/plugins');
   if (!response.ok) throw new Error(`加载插件配置失败（HTTP ${response.status}）`);
-  return response.json();
+  return data;
 }
 
 async function requestPluginRuntime() {
-  const response = await fetch('/api/plugins/runtime', {
-    headers: { Accept: 'application/json' },
-    cache: 'no-store',
-  });
-  if (redirectIfUnauthorized(response)) throw new Error('登录状态已失效，正在跳转到登录页…');
+  const { response, data } = await fetchJson('/api/plugins/runtime');
   if (!response.ok) throw new Error(`读取插件运行状态失败（HTTP ${response.status}）`);
-  return response.json();
+  return data;
 }
 
 async function requestPluginSave(payload) {
-  const response = await fetch('/api/plugins/strm-url-switch', {
+  return fetchJson('/api/plugins/strm-url-switch', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
-    body: JSON.stringify(payload),
+    body: payload,
+    timeout: SAVE_REQUEST_TIMEOUT,
+    headers: { 'X-AutoFilm-Request': '1' },
   });
-  if (redirectIfUnauthorized(response)) return { response, data: {} };
-  const data = await response.json().catch(() => ({}));
-  return { response, data };
 }
 
 async function requestPluginAction(action, taskIds) {
-  const response = await fetch(`/api/plugins/strm-url-switch/${action}`, {
+  return fetchJson(`/api/plugins/strm-url-switch/${action}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-AutoFilm-Request': '1' },
-    body: JSON.stringify({ task_ids: taskIds }),
-    cache: 'no-store',
+    body: { task_ids: taskIds },
+    timeout: SAVE_REQUEST_TIMEOUT,
+    headers: { 'X-AutoFilm-Request': '1' },
   });
-  if (redirectIfUnauthorized(response)) return { response, data: {} };
-  const data = await response.json().catch(() => ({}));
-  return { response, data };
 }
 
 
@@ -550,7 +539,8 @@ function applyState(data) {
   state.schema = data.schema;
   state.version = data.version || 0;
   state.webVersion = data.web_version || 0;
-  state.runtime = data.runtime || {};
+  // /api/state 不再携带 runtime；缺失时保留上一轮的值，避免刷新把状态清空。
+  state.runtime = data.runtime || state.runtime || {};
   state.config = normalizeBusiness(data.config);
   state.web = normalizeWeb(data.web);
   state.savedBusiness = JSON.stringify(businessPayload());
@@ -568,7 +558,10 @@ function applyState(data) {
 
 async function refresh() {
   try {
+    // 版本变化触发的重建不应该让长页面跳回顶部。
+    const scroll = window.scrollY;
     applyState(await requestState());
+    if (scroll > 0) window.scrollTo({ top: scroll, behavior: 'auto' });
   } catch (err) {
     showAlert('error', err.message);
   }
@@ -591,8 +584,11 @@ function renderNav() {
 }
 
 function navButton(key, label) {
-  const node = element('button', `nav-item${state.active === key ? ' is-active' : ''}`, label);
+  const current = state.active === key;
+  const node = element('button', `nav-item${current ? ' is-active' : ''}`, label);
   node.type = 'button';
+  // 只有 class 的话，屏幕阅读器读不出「当前分区」是哪一项。
+  if (current) node.setAttribute('aria-current', 'page');
   node.addEventListener('click', () => setActive(key));
   return node;
 }
@@ -602,17 +598,53 @@ function defaultSectionKey() {
   return sections.length ? sections[0].key : '';
 }
 
+// 记录我们自己写入的 hash：popstate 与 hashchange 可能为同一次导航各触发一次，
+// 用它去重，避免同一次导航把整页重建两遍。
+let lastLocationHash = null;
+
+// 分区/分栏切换写入历史记录：浏览器返回键应回到上一个分区，而不是直接退出面板。
+function pushLocation(hash) {
+  const target = hash || window.location.pathname;
+  if (window.location.hash !== hash) {
+    window.history.pushState(null, '', target);
+  }
+  lastLocationHash = window.location.hash;
+}
+
+function onLocationChange() {
+  if (window.location.hash === lastLocationHash) return;
+  lastLocationHash = window.location.hash;
+  const key = activeFromHash();
+  if (key !== state.active) {
+    state.active = key;
+    state.tab = '';
+    closeEditor(false);
+    renderNav();
+    render();
+    revealActiveNav();
+    return;
+  }
+  render();
+}
+
+function revealActiveNav() {
+  // ≤1024px 时导航是横向滚动条（.nav 已设置 overflow-x:auto），
+  // 切到靠后的分区时要把当前项滚进视野，否则用户看不到自己选的是哪一项。
+  const current = document.querySelector('.nav-item.is-active');
+  if (current && typeof current.scrollIntoView === 'function') {
+    current.scrollIntoView({ block: 'nearest', inline: 'center' });
+  }
+}
+
 function setActive(key) {
   state.active = key;
   state.tab = '';
   closeEditor(false);
-  const hash = key === defaultSectionKey() ? '' : `#${encodeURIComponent(key)}`;
-  if (window.location.hash !== hash) {
-    window.history.replaceState(null, '', hash || window.location.pathname);
-  }
+  pushLocation(key === defaultSectionKey() ? '' : `#${encodeURIComponent(key)}`);
   clearAlert();
   renderNav();
   render();
+  revealActiveNav();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
@@ -634,6 +666,9 @@ function updateChrome(active) {
   byId('section-title').textContent = section ? section.title : '';
   const subtitle = (active && active.subtitle) || (section && section.subtitle) || '';
   byId('section-subtitle').textContent = subtitle;
+  // 多标签页运维时全部显示「AutoFilm 控制台」很难分辨，标题跟随分区。
+  const title = section ? section.title : '';
+  document.title = title ? `${title} · AutoFilm` : 'AutoFilm 控制台';
 }
 
 const REF_TONE_COUNT = 6;
@@ -713,10 +748,7 @@ function switchTab(key) {
   state.tab = key;
   closeEditor(false);
   clearAlert();
-  const hash = sections[0].key === key ? '' : `#${encodeURIComponent(key)}`;
-  if (window.location.hash !== hash) {
-    window.history.replaceState(null, '', hash || window.location.pathname);
-  }
+  pushLocation(sections[0].key === key ? '' : `#${encodeURIComponent(key)}`);
   render();
 }
 
@@ -736,7 +768,7 @@ function renderSingleSection(container, section, heading) {
   const wrapper = element('section', 'card');
   const actions = element('div', 'card-actions');
   if (section.realtime) actions.appendChild(element('span', 'pill pill-live', '实时生效'));
-  actions.appendChild(button('btn btn-primary btn-small', '保存', 'save', () => save()));
+  actions.appendChild(button('btn btn-primary btn-small save-action', '保存', 'save', () => save()));
   wrapper.appendChild(cardHead(heading || section.item_label, '', actions));
 
   const body = element('div', 'card-body padded');
@@ -865,7 +897,7 @@ function renderMediaWarpSection(container, section, heading) {
     button('btn btn-ghost btn-small', '从文件导入', 'folder', () => importMediaWarp()),
   );
   actions.appendChild(
-    button('btn btn-primary btn-small', '保存并重启', 'save', () => save()),
+    button('btn btn-primary btn-small save-action', '保存并重启', 'save', () => save()),
   );
   wrapper.appendChild(cardHead(heading || section.item_label, '', actions));
 
@@ -947,6 +979,7 @@ function openMediaWarpModal(title, path, yaml) {
   modal.appendChild(body);
   mask.appendChild(modal);
   document.body.appendChild(mask);
+  setupDialog(mask, modal);
 
   const onKeydown = (event) => {
     if (event.key === 'Escape') closeMediaWarpModal();
@@ -961,6 +994,7 @@ function openMediaWarpModal(title, path, yaml) {
 function closeMediaWarpModal() {
   if (!mediawarpModal) return;
   window.removeEventListener('keydown', mediawarpModal.onKeydown);
+  teardownDialog(mediawarpModal.mask);
   mediawarpModal.mask.remove();
   mediawarpModal = null;
 }
@@ -1024,6 +1058,8 @@ function openMediaWarpLog() {
   let source = 'service';
   let keyword = '';
   let lines = [];
+  // 增量游标：{ day, offset }，切换来源或手动刷新时清空。
+  let cursor = null;
   let meta = { path: '', dir: '', day: null, truncated: false, file_enabled: true, limit: 2000 };
 
   const logAbort = new AbortController();
@@ -1047,6 +1083,8 @@ function openMediaWarpLog() {
     if (value === source) return;
     source = value;
     lines = [];
+    // 换文件必须丢弃游标：两个日志文件的 offset 互不相干。
+    cursor = null;
     meta = { ...meta, path: '', day: null, truncated: false, file_enabled: true };
     for (const tab of tabs.children) {
       const active = tab.dataset.source === source;
@@ -1091,12 +1129,13 @@ function openMediaWarpLog() {
   modal.appendChild(body);
 
   const foot = element('div', 'modal-foot');
-  foot.appendChild(button('btn btn-ghost btn-small', '刷新', 'refresh', () => refresh()));
+  foot.appendChild(button('btn btn-ghost btn-small', '刷新', 'refresh', () => refresh(true)));
   foot.appendChild(button('btn btn-primary btn-small', '关闭', null, () => closeMediaWarpLog()));
   modal.appendChild(foot);
 
   mask.appendChild(modal);
   document.body.appendChild(mask);
+  setupDialog(mask, modal);
 
   const sourceLabel = () =>
     (MEDIAWARP_LOG_SOURCES.find((item) => item.value === source) || {}).label || '该日志';
@@ -1153,20 +1192,43 @@ function openMediaWarpLog() {
     describePath();
   }
 
-  async function refresh() {
+  // 增量渲染：只把新增行追加到现有列表（按当前关键词过滤），
+  // 没有列表节点（首屏是空态提示）时退回整体重绘。
+  function appendLines(incoming) {
+    const list = body.querySelector('.log-lines');
+    if (!list) {
+      renderLines();
+      return;
+    }
+    const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - LOG_BOTTOM_TOLERANCE;
+    const needle = String(keyword || '')
+      .trim()
+      .toLowerCase();
+    for (const line of incoming) {
+      if (needle && !line.toLowerCase().includes(needle)) continue;
+      list.appendChild(renderMediaWarpLogLine(line));
+    }
+    while (list.children.length > meta.limit) list.firstElementChild.remove();
+    if (atBottom) body.scrollTop = body.scrollHeight;
+    updateCount(filterLogLines(lines, keyword).length);
+    describePath();
+  }
+
+  async function refresh(force = false) {
     if (disposed || inFlight) return;
     inFlight = true;
     const requested = source;
     try {
-      const { response, data } = await requestMediaWarpLog(requested, logAbort.signal);
+      const { response, data } = await requestMediaWarpLog(
+        requested,
+        logAbort.signal,
+        force ? null : cursor,
+      );
       if (disposed || requested !== source) return;
       if (!response.ok) {
         throw new Error(data.message || `读取日志失败（HTTP ${response.status}）`);
       }
       const next = Array.isArray(data.lines) ? data.lines.map(String) : [];
-      const changed =
-        next.length !== lines.length || next.some((line, index) => line !== lines[index]);
-      lines = next;
       meta = {
         path: data.path || '',
         dir: data.dir || '',
@@ -1175,12 +1237,21 @@ function openMediaWarpLog() {
         file_enabled: data.file_enabled !== false,
         limit: Number(data.limit) || 2000,
       };
-      if (changed) {
+      // 旧后端不回 reset/offset：按整体重绘处理，行为与改造前一致。
+      const reset = force || data.reset !== false || cursor === null;
+      if (reset) {
+        lines = next;
         renderLines();
+      } else if (next.length) {
+        lines = lines.concat(next);
+        if (lines.length > meta.limit) lines = lines.slice(-meta.limit);
+        appendLines(next);
       } else {
         updateCount(filterLogLines(lines, keyword).length);
         describePath();
       }
+      cursor =
+        data.day && Number.isFinite(data.offset) ? { day: data.day, offset: data.offset } : null;
     } catch (err) {
       if (disposed) return;
       body.textContent = '';
@@ -1188,7 +1259,9 @@ function openMediaWarpLog() {
         element(
           'p',
           'modal-error',
-          err.name === 'AbortError' ? '读取日志超时，正在重试…' : err.message,
+          err.name === 'AbortError' || err.name === 'TimeoutError'
+            ? '读取日志超时，正在重试…'
+            : err.message,
         ),
       );
     } finally {
@@ -1210,6 +1283,7 @@ function openMediaWarpLog() {
     logAbort.abort();
     window.clearInterval(timer);
     window.removeEventListener('keydown', onKeydown);
+    teardownDialog(mask);
     mask.remove();
   };
 
@@ -2079,6 +2153,7 @@ function openPluginChangeLog() {
 
   mask.appendChild(modal);
   document.body.appendChild(mask);
+  setupDialog(mask, modal);
 
   function filteredRecords() {
     const needle = String(keyword || '').trim().toLowerCase();
@@ -2145,6 +2220,7 @@ function openPluginChangeLog() {
   mask.addEventListener('click', onMaskClick);
   pluginLogClose = () => {
     window.removeEventListener('keydown', onKeydown);
+    teardownDialog(mask);
     mask.remove();
   };
 
@@ -3241,6 +3317,7 @@ function closeEditor(sync = true, keepDraft = false) {
   state.editorSnapshot = null;
   if (editorModal) {
     window.removeEventListener('keydown', editorModal.onKeydown);
+    teardownDialog(editorModal.mask);
     editorModal.mask.remove();
     editorModal = null;
   }
@@ -3275,6 +3352,7 @@ function openEditor(section, index, created = false) {
   modal.appendChild(foot);
   mask.appendChild(modal);
   document.body.appendChild(mask);
+  setupDialog(mask, modal);
 
   const onKeydown = (event) => {
     if (event.key === 'Escape') closeEditor();
@@ -3955,6 +4033,7 @@ function openAlistBrowser(item, field, input) {
 
   mask.appendChild(modal);
   document.body.appendChild(mask);
+  setupDialog(mask, modal);
 
   const onKeydown = (event) => {
     if (event.key === 'Escape') closeAlistBrowser();
@@ -3971,6 +4050,7 @@ function openAlistBrowser(item, field, input) {
     for (const controller of pendingRequests) controller.abort();
     pendingRequests.clear();
     window.removeEventListener('keydown', onKeydown);
+    teardownDialog(mask);
     mask.remove();
   };
 
@@ -4103,7 +4183,11 @@ function openTaskLog(section, item) {
   closeEditor();
 
   let disposed = false;
-  let lastLines = null;
+  // 增量协议：cursor 是上一轮的 next_seq，服务端只回它之后的新行。
+  let cursor = null;
+  let limit = 1024;
+  let listNode = null;
+  let lastLines = [];
   let running = false;
   let inFlight = false;
   const logAbort = new AbortController();
@@ -4122,27 +4206,47 @@ function openTaskLog(section, item) {
   modal.appendChild(body);
 
   const foot = element('div', 'modal-foot');
-  foot.appendChild(button('btn btn-ghost btn-small', '刷新', 'refresh', () => refresh()));
+  // 手动刷新按「整体重读」处理（清掉游标），否则增量协议下会看到空结果。
+  foot.appendChild(button('btn btn-ghost btn-small', '刷新', 'refresh', () => refresh(true)));
   foot.appendChild(button('btn btn-primary btn-small', '关闭', null, () => closeTaskLog()));
   modal.appendChild(foot);
 
   mask.appendChild(modal);
   document.body.appendChild(mask);
+  setupDialog(mask, modal);
+
+  function atBottomNow() {
+    return body.scrollTop + body.clientHeight >= body.scrollHeight - LOG_BOTTOM_TOLERANCE;
+  }
 
   function renderLines(lines) {
-    const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - LOG_BOTTOM_TOLERANCE;
+    const atBottom = atBottomNow();
     body.textContent = '';
+    listNode = null;
     if (!lines.length) {
       body.appendChild(
         element('p', 'modal-hint', '暂无运行日志，运行一次任务后即可在这里查看。'),
       );
       return;
     }
-    const list = element('div', 'log-lines');
+    listNode = element('div', 'log-lines');
     for (const line of lines) {
-      list.appendChild(renderLogLine(line));
+      listNode.appendChild(renderLogLine(line));
     }
-    body.appendChild(list);
+    body.appendChild(listNode);
+    if (atBottom) body.scrollTop = body.scrollHeight;
+  }
+
+  // 增量渲染：只把新行追加到现有列表，避免每次轮询都重建上千个节点。
+  function appendLines(lines) {
+    if (!lines.length) return;
+    if (!listNode) {
+      renderLines(lastLines);
+      return;
+    }
+    const atBottom = atBottomNow();
+    for (const line of lines) listNode.appendChild(renderLogLine(line));
+    while (listNode.children.length > limit) listNode.firstElementChild.remove();
     if (atBottom) body.scrollTop = body.scrollHeight;
   }
 
@@ -4150,35 +4254,49 @@ function openTaskLog(section, item) {
     status.className = running ? 'pill pill-live log-status' : 'pill log-status';
     status.textContent = running
       ? '运行中 · 自动刷新'
-      : `共 ${lastLines.length} 行 · 最多保留 1024 行`;
+      : `共 ${lastLines.length} 行 · 最多保留 ${limit} 行`;
   }
 
-  async function refresh() {
+  async function refresh(force = false) {
     if (disposed || inFlight) return;
     inFlight = true;
     try {
-      const { response, data } = await requestTaskLog(module, id, logAbort.signal);
+      const { response, data } = await requestTaskLog(
+        module,
+        id,
+        logAbort.signal,
+        force ? null : cursor,
+      );
       if (disposed) return;
       if (!response.ok) {
         throw new Error(data.message || `读取日志失败（HTTP ${response.status}）`);
       }
-      const lines = Array.isArray(data.lines) ? data.lines.map(String) : [];
-      const changed =
-        lastLines === null ||
-        lines.length !== lastLines.length ||
-        lines.some((line, index) => line !== lastLines[index]);
-      lastLines = lines;
+      if (Number.isFinite(data.limit) && data.limit > 0) limit = data.limit;
+      const incoming = Array.isArray(data.lines) ? data.lines.map(String) : [];
+      // 旧版后端不回 reset/next_seq：按整体重绘处理，行为与改造前一致。
+      const reset = force || data.reset !== false || cursor === null;
       running = Boolean(data.running) || isRunning(`${module}:${id}`);
-      if (changed) renderLines(lines);
+      if (reset) {
+        lastLines = incoming.slice(-limit);
+        renderLines(lastLines);
+      } else if (incoming.length) {
+        lastLines = lastLines.concat(incoming);
+        if (lastLines.length > limit) lastLines = lastLines.slice(-limit);
+        appendLines(incoming);
+      }
+      if (Number.isFinite(data.next_seq)) cursor = data.next_seq;
       updateStatus();
     } catch (err) {
       if (disposed) return;
       body.textContent = '';
+      listNode = null;
       body.appendChild(
         element(
           'p',
           'modal-error',
-          err.name === 'AbortError' ? '读取日志超时，正在重试…' : err.message,
+          err.name === 'AbortError' || err.name === 'TimeoutError'
+            ? '读取日志超时，正在重试…'
+            : err.message,
         ),
       );
     } finally {
@@ -4201,6 +4319,7 @@ function openTaskLog(section, item) {
     logAbort.abort();
     window.clearInterval(timer);
     window.removeEventListener('keydown', onKeydown);
+    teardownDialog(mask);
     mask.remove();
   };
 
@@ -4301,45 +4420,88 @@ async function runAll(section) {
   }
 }
 
+// 轮询用「递归 setTimeout + 指数退避」而不是固定 interval：
+// 服务端掉线时不会每 3 秒打一次无效请求，恢复后又能立刻回到正常节奏。
+const POLL_MAX_BACKOFF = 15000;
+let pollActive = false;
+let pollBackoff = POLL_INTERVAL;
+let pollFailures = 0;
+let connectionAlert = false;
+
 function startPolling() {
-  if (state.pollTimer != null) return;
-  state.pollTimer = window.setInterval(pollRuntime, POLL_INTERVAL);
-  state.pollKick = window.setTimeout(pollRuntime, 900);
+  if (pollActive || !state.schema) return;
+  pollActive = true;
+  pollBackoff = POLL_INTERVAL;
+  // /api/state 不再带 runtime，首屏的下次运行时间要靠第一次 runtime 轮询补齐，
+  // 因此这里不再延迟 900ms，直接发起。
+  armPolling(0);
 }
 
 function stopPolling() {
-  if (state.pollTimer == null) return;
-  window.clearInterval(state.pollTimer);
-  window.clearTimeout(state.pollKick);
-  state.pollTimer = null;
+  pollActive = false;
+  if (state.pollTimer != null) {
+    window.clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
   state.pollKick = null;
+}
+
+function armPolling(delay) {
+  if (!pollActive) return;
+  state.pollTimer = window.setTimeout(async () => {
+    state.pollTimer = null;
+    const ok = await pollRuntime();
+    if (!pollActive) return;
+    pollBackoff = ok ? POLL_INTERVAL : Math.min(pollBackoff * 2, POLL_MAX_BACKOFF);
+    armPolling(pollBackoff);
+  }, delay);
+}
+
+function notePollSuccess() {
+  if (pollFailures > 0) {
+    pollFailures = 0;
+    pollBackoff = POLL_INTERVAL;
+  }
+  if (connectionAlert) {
+    connectionAlert = false;
+    clearAlert();
+  }
+}
+
+function notePollFailure() {
+  pollFailures += 1;
+  connectionAlert = true;
+  showAlert('error', `与服务器连接中断，正在自动重试（第 ${pollFailures} 次）`);
 }
 
 async function pollRuntime() {
   try {
-    const response = await fetch('/api/runtime', {
-      headers: { Accept: 'application/json' },
-      cache: 'no-store',
-    });
-    if (redirectIfUnauthorized(response)) return;
-    if (response.ok) {
-      const data = await response.json();
-      state.runtime = data.runtime || {};
-
-      const running = state.runtime.running || [];
-      for (const key of Array.from(state.pending)) {
-        if (running.includes(key)) state.pending.delete(key);
-      }
-      syncRuntimeUi();
-
-      const versionChanged =
-        (data.version != null && data.version !== state.version) ||
-        (data.web_version != null && data.web_version !== state.webVersion);
-      if (versionChanged && !state.dirty && !state.saving && !editorModal) {
-        await refresh();
-      }
+    const { response, data } = await fetchJson('/api/runtime', { timeout: POLL_INTERVAL * 3 });
+    if (redirectIfUnauthorized(response)) return true;
+    if (!response.ok) {
+      notePollFailure();
+      return false;
     }
+    notePollSuccess();
+    state.runtime = data.runtime || {};
+
+    const running = state.runtime.running || [];
+    for (const key of Array.from(state.pending)) {
+      if (running.includes(key)) state.pending.delete(key);
+    }
+    syncRuntimeUi();
+
+    const versionChanged =
+      (data.version != null && data.version !== state.version) ||
+      (data.web_version != null && data.web_version !== state.webVersion);
+    if (versionChanged && !state.dirty && !state.saving && !editorModal) {
+      await refresh();
+    }
+    return true;
   } catch (err) {
+    // 401 会走 redirectIfUnauthorized 跳转，这里只剩网络/超时错误：不能静默。
+    notePollFailure();
+    return false;
   }
 
   if (state.pending.size) {
@@ -4414,6 +4576,11 @@ function clearFieldErrors() {
   for (const node of document.querySelectorAll('.field-error')) {
     node.remove();
   }
+  // 与 applyErrors 加的 aria-* 成对清理，避免清掉错误提示后输入框仍被判为非法。
+  for (const node of document.querySelectorAll('[aria-invalid="true"]')) {
+    node.removeAttribute('aria-invalid');
+    node.removeAttribute('aria-describedby');
+  }
   for (const node of document.querySelectorAll('.item-card.is-invalid')) {
     node.classList.remove('is-invalid');
   }
@@ -4443,7 +4610,16 @@ function applyErrors(errors) {
     container.classList.add('is-invalid');
     const row = container.closest('tr');
     if (row) row.classList.add('is-invalid');
-    container.appendChild(element('p', 'field-error', error.message));
+    // 把错误文本与具体控件关联起来：屏幕阅读器聚焦到该输入框时能读出原因，
+    // 而不是只看到页面上多了一行红字。
+    const errorNode = element('p', 'field-error', error.message);
+    errorNode.id = `field-error-${String(error.field || 'global').replace(/[^A-Za-z0-9_-]/g, '-')}`;
+    container.appendChild(errorNode);
+    const control = container.querySelector('input, select, textarea');
+    if (control) {
+      control.setAttribute('aria-invalid', 'true');
+      control.setAttribute('aria-describedby', errorNode.id);
+    }
     if (!first) first = container;
   }
   if (first) first.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -4456,6 +4632,9 @@ function applyErrors(errors) {
 function setBusy(busy) {
   if (busy) setSaveStatus('saving');
   else if (state.saveState === 'saving') syncDirty();
+  // 屏幕阅读器与键盘用户都要能感知「正在保存」，不能只靠右下角的一行文字。
+  byId('save-status').setAttribute('aria-busy', busy ? 'true' : 'false');
+  for (const node of document.querySelectorAll('.save-action')) node.disabled = busy;
 }
 
 function reportSaveFailure(response, data, label) {
@@ -4486,11 +4665,19 @@ function reportSaveFailure(response, data, label) {
 }
 
 async function save() {
-  if (state.saving) return false;
+  if (state.saving) {
+    // 静默拒绝会让用户以为点击没生效，这里明确告知「正在保存」。
+    toast('warn', '正在保存，请稍候…');
+    return false;
+  }
 
   const businessDirty = JSON.stringify(businessPayload()) !== state.savedBusiness;
   const webDirty = JSON.stringify(webPayload()) !== state.savedWeb;
   if (!businessDirty && !webDirty) {
+    // 上一次校验失败后把值改回原样，这里也要把残留的红字与横幅清掉，
+    // 否则页面会一直显示一条已经不成立的错误。
+    clearAlert();
+    clearFieldErrors();
     syncDirty();
     toast('warn', '没有需要保存的改动');
     return true;
@@ -4545,10 +4732,17 @@ async function save() {
       for (const note of notes) toast('warn', note);
       showAlert('warn', '配置已保存并实时生效', notes);
     }
+    // 保存成功后上一次的字段级校验标记必须消失。
+    clearFieldErrors();
     return true;
   } catch (err) {
-    const message = `保存失败：${err.message}`;
-    setSaveStatus('error', '保存失败');
+    // 超时与真正的失败必须分开：服务端可能已经写盘并重启了 MediaWarp，
+    // 此时提示「保存失败」会诱导用户重复提交（触发 409 或二次重启）。
+    const timedOut = err.name === 'TimeoutError';
+    const message = timedOut
+      ? '保存请求超时：配置可能已经生效，请稍后刷新页面核对，不要重复提交'
+      : `保存失败：${err.message}`;
+    setSaveStatus('error', timedOut ? '保存结果未知' : '保存失败');
     showAlert('error', message);
     toast('error', message);
     return false;
@@ -4609,34 +4803,84 @@ function bindChrome() {
   logoutButton.appendChild(icon('logout'));
   logoutButton.title = '退出登录';
   logoutButton.addEventListener('click', logout);
-  window.addEventListener('hashchange', () => {
-    const key = activeFromHash();
-    if (key !== state.active) {
-      state.active = key;
-      state.tab = '';
-      closeEditor(false);
-      renderNav();
-      render();
-      return;
-    }
-    render();
-  });
+  window.addEventListener('hashchange', onLocationChange);
+  window.addEventListener('popstate', onLocationChange);
   window.addEventListener('beforeunload', (event) => {
     if (!state.dirty) return;
     event.preventDefault();
     event.returnValue = '';
   });
+  // 后台标签页不再轮询：浏览器会节流定时器，留着只会产生无意义的网络与内存占用。
+  // 回到前台立刻补一次，保证看到的是最新状态而不是几分钟前的快照。
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopPolling();
+      stopPluginPolling();
+      return;
+    }
+    startPolling();
+    if (state.active === 'plugins') startPluginPolling();
+  });
+}
+
+// 首屏骨架：`/api/state` 没回来之前正文是空的，用户只会看到侧栏和一条错误。
+// 用与浏览页同款的脉冲条占位，加载结束或失败再替换成正文/错误卡片。
+function renderBootSkeleton() {
+  const content = byId('content');
+  content.textContent = '';
+  const card = element('section', 'card');
+  const body = element('div', 'card-body');
+  for (let index = 0; index < 5; index += 1) {
+    body.appendChild(element('div', 'browser-skeleton boot-skeleton'));
+  }
+  card.appendChild(body);
+  content.appendChild(card);
+}
+
+function renderBootError(err, retrying) {
+  const content = byId('content');
+  content.textContent = '';
+  const card = element('section', 'card');
+  const body = element('div', 'card-body');
+  body.appendChild(element('h2', null, '面板数据加载失败'));
+  body.appendChild(element('p', 'muted', err.message || '未知错误'));
+  if (retrying) {
+    body.appendChild(element('p', 'muted', '正在自动重试…'));
+  } else {
+    const actions = element('div', 'card-actions');
+    actions.appendChild(button('btn btn-primary', '重试', 'refresh', () => bootState(0)));
+    body.appendChild(actions);
+  }
+  card.appendChild(body);
+  content.appendChild(card);
+  showAlert('error', err.message);
+}
+
+async function bootState(attempt = 0) {
+  if (attempt === 0) {
+    clearAlert();
+    renderBootSkeleton();
+  }
+  try {
+    applyState(await requestState());
+  } catch (err) {
+    // 前三次静默重试（1s/2s/4s），仍失败才把「重试」按钮交给用户。
+    if (attempt < 3) {
+      renderBootError(err, true);
+      window.setTimeout(() => bootState(attempt + 1), 1000 * 2 ** attempt);
+      return;
+    }
+    renderBootError(err, false);
+  }
 }
 
 async function boot() {
   loadTheme();
   bindChrome();
   setupReveal();
-  try {
-    applyState(await requestState());
-  } catch (err) {
-    showAlert('error', err.message);
-  }
+  // 初始地址就是「当前页」，不能让它和第一次 hashchange/popstate 判重时被误认为新导航。
+  lastLocationHash = window.location.hash;
+  await bootState();
 }
 
 boot();

@@ -1,16 +1,19 @@
 use std::{collections::HashMap, sync::OnceLock};
 
+// 面板前端产物由 assets/build.mjs（esbuild）生成并**提交**到 assets/dist/：
+// 这样 cargo build / Dockerfile / 发布流水线都不需要 Node，只有改前端源码时
+// 才需要在该目录执行 `npm install && npm run build`（CI 会校验 dist 是否为最新）。
 pub const INDEX_HTML: &str = include_str!("assets/index.html");
-pub const APP_CSS: &str = include_str!("assets/app.css");
-pub const APP_JS: &str = include_str!("assets/app.js");
+pub const APP_CSS: &str = include_str!("assets/dist/app.css");
+pub const APP_JS: &str = include_str!("assets/dist/app.js");
 
 pub const THEME_JS: &str = include_str!("assets/theme.js");
 
 pub const FAVICON_ICO: &[u8] = include_bytes!("assets/favicon.ico");
 
 pub const LOGIN_HTML: &str = include_str!("assets/login.html");
-pub const LOGIN_CSS: &str = include_str!("assets/login.css");
-pub const LOGIN_JS: &str = include_str!("assets/login.js");
+pub const LOGIN_CSS: &str = include_str!("assets/dist/login.css");
+pub const LOGIN_JS: &str = include_str!("assets/dist/login.js");
 
 const APP_JS_NAME: &str = "app.js";
 const APP_CSS_NAME: &str = "app.css";
@@ -38,6 +41,37 @@ pub fn etag(name: &str) -> &'static str {
     });
 
     etags.get(name).map(String::as_str).unwrap_or("")
+}
+
+/// 静态资源的预压缩字节：首次访问时压缩一次并缓存，之后所有请求直接复用。
+///
+/// 不这么做的话，每个新会话打开面板都要把 150KB 的 app.js 现场压一遍，
+/// 压缩开销落在首屏关键路径上。
+pub fn gzip(name: &str) -> Option<&'static [u8]> {
+    static GZIP: OnceLock<HashMap<&'static str, Vec<u8>>> = OnceLock::new();
+    let compressed = GZIP.get_or_init(|| {
+        let mut map = HashMap::new();
+        for (asset, bytes) in [
+            (APP_JS_NAME, APP_JS.as_bytes()),
+            (APP_CSS_NAME, APP_CSS.as_bytes()),
+            (INDEX_HTML_NAME, INDEX_HTML.as_bytes()),
+            (THEME_JS_NAME, THEME_JS.as_bytes()),
+            (LOGIN_HTML_NAME, LOGIN_HTML.as_bytes()),
+            (LOGIN_CSS_NAME, LOGIN_CSS.as_bytes()),
+            (LOGIN_JS_NAME, LOGIN_JS.as_bytes()),
+        ] {
+            // 小文件现压和缓存的收益都不明显，跳过以省内存。
+            if bytes.len() < 2048 {
+                continue;
+            }
+            if let Some(packed) = super::http::gzip_bytes(bytes) {
+                map.insert(asset, packed);
+            }
+        }
+        map
+    });
+
+    compressed.get(name).map(Vec::as_slice)
 }
 
 /// FNV-1a 64 位指纹，避免为静态资源引入额外的哈希依赖。

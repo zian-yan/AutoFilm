@@ -13,6 +13,8 @@
 
 autofilm/target
 autofilm/alist-client-rs/target
+# 前端依赖不进构建上下文；dist/ 必须保留（Rust 侧 include_str! 需要）
+autofilm/src/admin/assets/node_modules
 autofilm/logs
 autofilm/media
 autofilm/strm

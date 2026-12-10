@@ -174,3 +174,29 @@ jobs:
       - name: Audit Alist Client
         working-directory: autofilm
         run: cargo audit --file alist-client-rs/Cargo.lock
+
+  # 前端产物入库换来了「cargo build 不需要 Node」，代价是必须保证 dist/ 与源文件同步。
+  # 这里只校验、不改文件：不一致就直接失败，提示贡献者本地 npm run build 后提交。
+  admin-assets:
+    name: Admin Assets Freshness
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone Repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: autofilm/src/admin/assets/package-lock.json
+
+      - name: Install Dependencies
+        working-directory: autofilm/src/admin/assets
+        run: npm ci
+
+      - name: Verify dist Is Up To Date
+        working-directory: autofilm/src/admin/assets
+        run: npm run check
+

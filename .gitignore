@@ -23,6 +23,8 @@ autofilm/strm/*
 autofilm/media/*
 autofilm/target/*
 autofilm/alist-client-rs/target/*
+# 前端工具链依赖不进仓库；dist/ 是构建产物，必须提交（见 assets/build.mjs）
+autofilm/src/admin/assets/node_modules/*
 autofilm/__pycache__/*
 autofilm/.mypy_cache/*
 

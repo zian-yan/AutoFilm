@@ -1,0 +1,14 @@
+{
+  "name": "autofilm-admin-assets",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AutoFilm 管理面板的前端资源构建（产物提交到 dist/，Rust 侧用 include_str! 内联）",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node build.mjs --check"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
