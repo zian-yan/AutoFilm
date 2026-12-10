@@ -9,6 +9,33 @@
 
 ## [Unreleased]
 
+### ⚡ 优化
+
+- **[Admin]**: 任务日志与 MediaWarp 日志改为**增量读取**。服务端按序号 / 字节偏移只回新增内容，前端改为追加渲染；任务日志弹窗不再每 500ms 重发 1024 行，MediaWarp 访问日志不再每秒重读最多 4MB。旧的 `lines` 字段保留，混用新旧面板不会白屏。
+- **[Admin]**: `/api/state` 首屏不再携带 `runtime`（`next_runs` 这类每秒变化的字段交给 `/api/runtime`），并支持 `ETag` → `304`；静态资源在启动期压缩一次并复用，`app.js` 经 esbuild 打包后由 161 KB 降到 87 KB（gzip 29 KB）。
+- **[Admin]**: `/api/runtime` 的 `next_runs` 增加缓存，只在任务 cron 变化或上次时间已过时重算，面板每 3 秒轮询不再重复解析全部 cron。
+- **[Admin]**: 面板轮询改为指数退避（3s→15s），断连时显示「与服务器连接中断」并在恢复后自动清除；标签页隐藏时暂停轮询，回到前台立即补一次。
+- **[Admin]**: 保存与读取请求补上超时与取消。保存最长等 90 秒，超时提示改为「配置可能已生效，请刷新核对」而不是误报失败；保存期间按钮禁用并带 `aria-busy`。
+- **[Admin]**: 配置变更检测由「只看 mtime」改为 `(mtime, 长度)`，同一秒内的第二次保存不再漏检；配置落盘的 `fsync` 移出 async worker，NAS 挂载下不再阻塞其它请求。
+- **[Core]**: 移除未使用的 `image` 解码器（`gif` 等）并切换 `serde_yaml_ng`；release 改为 `opt-level = "s"`，二进制由 15.3 MB 降至 11.1 MB。
+
+### 🔄 变更
+
+- **[Admin]**: 前端资源改由 esbuild 构建，产物提交到 `autofilm/src/admin/assets/dist/`，`cargo build` 与镜像构建依旧不需要 Node。修改前端请在该目录执行 `npm install && npm run build`；CI 会校验 `dist/` 是否与源码一致。
+- **[Admin]**: `/api/state` 响应不再包含 `runtime` 字段，需要运行状态的自建脚本请改调 `/api/runtime`。
+
+### 🐛 修复
+
+- **[Admin]**: 面板并发连接打满时，503 现在能真正送达客户端。此前带未读请求数据直接关闭连接会触发 RST，客户端只看到连接被重置。
+- **[Admin]**: 校验失败后把字段改回原样再保存，残留的错误横幅与字段红字现在会被清除。
+- **[Admin]**: 修改面板监听地址的耗时从约 2 秒降到个位数毫秒：不再在 async worker 上同步等待 accept 线程退出。
+
+### 🔧 工程与维护
+
+- **[Admin]**: 新增免认证 `GET /healthz`（仅回内存状态），镜像加入 `HEALTHCHECK`；未启用面板时按进程存活判定，不会永久不健康。
+- **[Admin]**: CI 增加 PR 触发、`cargo clippy -- -D warnings`、`cargo audit` 与前端产物新鲜度检查；`rustfmt` 固定到 `nightly-2026-11-13`，避免 nightly 漂移导致格式检查无故变红。
+- **[Admin]**: 面板补充无障碍支持：弹窗具备 `role="dialog"` / `aria-modal` / 焦点陷阱与关闭回焦，导航带 `aria-current`，字段错误与输入框通过 `aria-invalid` / `aria-describedby` 关联。
+
 ## [3.6.3] - 2026-12-07
 
 ### ✨ 新增
