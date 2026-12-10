@@ -3490,9 +3490,6 @@ function renderRow(section, item, index, columns) {
     const cell = element('td');
     if (columnIndex === 0) cell.classList.add('cell-name');
     cell.appendChild(cellContent(section, item, column));
-    if (columnIndex === 0 && section.module) {
-      cell.appendChild(element('span', 'lock-note is-hidden', '运行中 · 配置已锁定'));
-    }
     row.appendChild(cell);
   });
 
