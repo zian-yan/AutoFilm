@@ -1,11 +1,13 @@
 name: Continuous Integration
 
 # 触发规则：
-# - 推送 `v*.*.*` tag：发布闸门，覆盖镜像实际使用的两个平台（amd64 + arm64）；
-# - 拉取请求与手动触发：只跑 linux/amd64，够挡住绝大多数问题，不额外占用 arm runner；
+# - 推送到 `main` 或 `v*.*.*` tag：完整跑一次，包含镜像实际使用的两个平台（amd64 + arm64）；
+# - 拉取请求与手动触发：同样覆盖两个平台，架构相关问题不再等到发版才暴露；
 # - 日常本地仍可只跑 `cargo +nightly fmt --check` 与 `cargo test --locked --lib`。
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
   pull_request:
@@ -16,52 +18,20 @@ permissions:
 
 jobs:
   test:
-    name: Unit Testing (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: Unit Testing (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
 
     steps:
       - name: Clone Repository
         uses: actions/checkout@v6
 
       # rust-toolchain.toml 是编译器版本的唯一来源：直接装它，免得先装 stable 再被 rustup 换掉
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
-        shell: bash
-        run: |
-          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' autofilm/rust-toolchain.toml)
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-      - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            autofilm -> autofilm/target
-            autofilm/alist-client-rs -> autofilm/alist-client-rs/target
-
-      - name: Test AutoFilm
-        working-directory: autofilm
-        run: cargo test --locked
-
-      - name: Test Alist Client
-        working-directory: autofilm
-        run: cargo test --locked --manifest-path alist-client-rs/Cargo.toml
-
-  # arm64 只在发布 tag 上验证：镜像会同时产出 amd64 / arm64，发布前两个平台都要过测试；
-  # PR 与手动触发跑上面的 ubuntu-latest 即可，避免为日常改动支付 arm runner 成本。
-  test-arm:
-    name: Unit Testing (ubuntu-24.04-arm)
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04-arm
-
-    steps:
-      - name: Clone Repository
-        uses: actions/checkout@v6
-
       - name: Read pinned Rust toolchain
         id: rust-toolchain
         shell: bash
