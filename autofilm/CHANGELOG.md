@@ -9,6 +9,17 @@
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-10
+
+> **升级须知（请务必先读）**
+>
+> 本版为 4.0 大版本，主体是面板性能与稳定性的系统性改造：日志改为增量读取、首屏与运行状态拆分并支持 `ETag`、轮询退避、保存与读取补上超时、并发打满时的 503 能真正送达。**不兼容点只有一处**：`/api/state` 不再返回 `runtime` 字段，依赖它的自建脚本需改调 `/api/runtime`。`config.yaml` / `web.yaml` / `plugins.yaml` 结构未变，可直接沿用旧配置升级。
+
+### ⚠️ 破坏性变更
+
+- **[Admin]**: `/api/state` 响应不再包含 `runtime` 字段，运行状态（含每秒变化的 `next_runs`）统一由 `/api/runtime` 提供。
+  > **迁移说明**: 自建脚本或第三方客户端若从 `/api/state` 读取 `runtime` / `next_runs`，请改为请求 `GET /api/runtime`；其余配置与任务字段仍从 `/api/state` 获取，并可通过 `ETag` 命中 `304` 缓存。
+
 ### ⚡ 优化
 
 - **[Admin]**: 任务日志与 MediaWarp 日志改为**增量读取**。服务端按序号 / 字节偏移只回新增内容，前端改为追加渲染；任务日志弹窗不再每 500ms 重发 1024 行，MediaWarp 访问日志不再每秒重读最多 4MB。旧的 `lines` 字段保留，混用新旧面板不会白屏。
@@ -22,7 +33,6 @@
 ### 🔄 变更
 
 - **[Admin]**: 前端资源改由 esbuild 构建，产物提交到 `autofilm/src/admin/assets/dist/`，`cargo build` 与镜像构建依旧不需要 Node。修改前端请在该目录执行 `npm install && npm run build`；CI 会校验 `dist/` 是否与源码一致。
-- **[Admin]**: `/api/state` 响应不再包含 `runtime` 字段，需要运行状态的自建脚本请改调 `/api/runtime`。
 
 ### 🐛 修复
 
@@ -403,7 +413,10 @@
 
 <!-- 底部对比链接 -->
 
-[Unreleased]: https://github.com/zian-yan/AutoFilm/compare/v3.6.1...HEAD
+[Unreleased]: https://github.com/zian-yan/AutoFilm/compare/v4.0.0...HEAD
+[4.0.0]: https://github.com/zian-yan/AutoFilm/compare/v3.6.3...v4.0.0
+[3.6.3]: https://github.com/zian-yan/AutoFilm/compare/v3.6.2...v3.6.3
+[3.6.2]: https://github.com/zian-yan/AutoFilm/compare/v3.6.1...v3.6.2
 [3.6.1]: https://github.com/zian-yan/AutoFilm/compare/v3.6.0...v3.6.1
 [3.6.0]: https://github.com/zian-yan/AutoFilm/compare/v3.5.0...v3.6.0
 [3.5.0]: https://github.com/zian-yan/AutoFilm/compare/v3.4.0...v3.5.0
