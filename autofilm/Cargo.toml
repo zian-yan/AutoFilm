@@ -9,7 +9,9 @@ description = "一个为Emby、Jellyfin提供生成strm、动漫追番、绘制�
 [dependencies]
 clap = { version = "4.6.4", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+# 1.0.157 起修复了 RawValue 跳过校验、Value 解析栈溢出与 map key 非 UTF-8 报错
+# （RUSTSEC-2026-0649 / 0650 / 0659），下限不能低于它。
+serde_json = "1.0.157"
 # serde_yaml 0.9 已停止维护（上游标记 deprecated）；serde_yaml_ng 是 API 兼容的维护分支。
 serde_yaml_ng = "0.10.0"
 alist = { package = "alist-client-rs", path = "alist-client-rs" }

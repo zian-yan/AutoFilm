@@ -30,6 +30,10 @@
 - **[Admin]**: 校验失败后把字段改回原样再保存，残留的错误横幅与字段红字现在会被清除。
 - **[Admin]**: 修改面板监听地址的耗时从约 2 秒降到个位数毫秒：不再在 async worker 上同步等待 accept 线程退出。
 
+### 🔒 安全
+
+- **[Core]**: 升级存在安全公告的依赖：`serde_json` → `1.0.157`（RUSTSEC-2026-0649 / 0650 / 0659）、`url` → `2.5.9`（RUSTSEC-2026-0592）；子项目 `alist-client-rs` 同时升级 `h2`、`quinn-proto`、`quinn-udp`、`webpki-root-certs`、`tokio`（RUSTSEC-2026-0258 / 0338 / 0340 / 0343 / 0523 / 0524 / 0538 / 0383 / 0386）。`cargo audit` 恢复为 0 漏洞。
+
 ### 🔧 工程与维护
 
 - **[Admin]**: 新增免认证 `GET /healthz`（仅回内存状态），镜像加入 `HEALTHCHECK`；未启用面板时按进程存活判定，不会永久不健康。
