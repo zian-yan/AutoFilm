@@ -6,8 +6,6 @@ name: Continuous Integration
 # - 日常本地仍可只跑 `cargo +nightly fmt --check` 与 `cargo test --locked --lib`。
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*.*.*"
   pull_request:
