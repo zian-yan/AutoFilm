@@ -11,10 +11,28 @@ on:
   workflow_dispatch:
 
 jobs:
+  classify:
+    name: Classify Release Channel
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.release_channel.outputs.channel }}
+      prerelease: ${{ steps.release_channel.outputs.prerelease }}
+      publish_release: ${{ steps.release_channel.outputs.publish_release }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Classify version tag
+        id: release_channel
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: node .github/scripts/classify-release.mjs
+
   # 发布产物只有 Docker 镜像，不再产出面向用户的独立 release 二进制压缩包。
   # 镜像内必需的 Linux 二进制属于镜像构建的内部中间产物，由 build-docker 内部
   # 按 platforms 条件构建（见 build-image-binaries.yaml），不属于发布内容。
   build-docker:
+    needs: classify
     # 复用工作流内部声明了 packages: write（推 GHCR），调用方必须显式授予，
     # 否则整个 workflow 会在启动阶段直接 startup_failure。
     permissions:
@@ -23,6 +41,7 @@ jobs:
     uses: ./.github/workflows/build-docker.yaml
     with:
       push: true
+      channel: ${{ needs.classify.outputs.channel }}
       # 发布镜像的平台清单：同时也是镜像所需二进制的构建条件，
       # 不在列表中的平台既不会构建镜像，也不会编译二进制。
       platforms: "linux/amd64,linux/arm64"
@@ -32,12 +51,12 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: [build-docker]
+    needs: [classify, build-docker]
     # 两道门槛：
     # 1. 必须是版本 tag 触发的运行 —— 手动触发只重跑镜像，不产出 Release；
     # 2. 镜像是唯一发布产物，镜像构建 / 推送失败时不再创建 Release，
     #    避免出现「有版本号却没有对应镜像」的空发布。
-    if: ${{ always() && needs.build-docker.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    if: ${{ always() && needs.classify.result == 'success' && needs.classify.outputs.publish_release == 'true' && needs.build-docker.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -58,6 +77,8 @@ jobs:
       # 未找到对应章节时回退为根据 Git 提交记录自动生成。
       - name: Generate Release Body
         id: release_body
+        env:
+          RELEASE_CHANNEL: ${{ needs.classify.outputs.channel }}
         run: |
           set -euo pipefail
 
@@ -179,7 +200,11 @@ jobs:
           MAJOR="${MINOR%%.*}"
 
           BODY="${BODY}"$'\n\n'"### 🐳 Docker 镜像"$'\n\n'
-          BODY="${BODY}本次发布 \`${IMAGE}:latest\`（始终指向最新正式版）。需要可复现部署时改用固定版本标签：\`${IMAGE}:${VERSION}\`、\`${IMAGE}:${MINOR}\`、\`${IMAGE}:${MAJOR}\`。"
+          if [ "${RELEASE_CHANNEL}" = "prerelease" ]; then
+            BODY="${BODY}本次预发布仅提供不可变版本标签 \`${IMAGE}:${VERSION}\`（不会更新 \`latest\` 或主/次版本标签）。"
+          else
+            BODY="${BODY}本次发布 \`${IMAGE}:latest\`（始终指向最新正式版）。需要可复现部署时改用固定版本标签：\`${IMAGE}:${VERSION}\`、\`${IMAGE}:${MINOR}\`、\`${IMAGE}:${MAJOR}\`。"
+          fi
           BODY="${BODY}"$'\n\n'"发布产物只提供 Docker 镜像，不再提供独立二进制压缩包；需要裸二进制时请按 README 从源码构建。"
 
           COMPOSE_CONTENT=$(cat autofilm/docker/compose.yaml)
@@ -196,12 +221,11 @@ jobs:
             echo "EOF"
           } >> "${GITHUB_OUTPUT}"
 
-      # 一律发布为正式版：不再维护滚动 pre-release 分支，
-      # Releases 列表里只会出现 v* 版本，不会有一堆 pre-release 干扰。
+      # 预发布 tag 创建 GitHub prerelease；手动触发由 classify 排除在 Release 之外。
       # 注意：发布只带说明，不再上传任何二进制附件 —— 唯一发布产物是 Docker 镜像。
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.release_tag.outputs.tag_name }}
-          prerelease: false
+          prerelease: ${{ needs.classify.outputs.prerelease == 'true' }}
           body: ${{ steps.release_body.outputs.body }}

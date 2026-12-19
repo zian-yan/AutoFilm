@@ -15,6 +15,10 @@ on:
         required: false
         type: string
         default: "linux/amd64,linux/arm64"
+      channel:
+        description: "发布通道：stable（正式版）、prerelease（预发布）或 edge（手动重跑）"
+        required: true
+        type: string
     secrets:
       # 允许为空：fork 或未配置 Docker Hub 凭据时自动跳过 Docker Hub，
       # 只推送到 GHCR（使用内置 GITHUB_TOKEN），避免整条发布流水线中断。
@@ -75,18 +79,17 @@ jobs:
         with:
           # 同时生成 Docker Hub 和 GHCR 的镜像标签，两边标签规则完全保持一致
           images: ${{ steps.registry.outputs.images }}
-          # 正式版 tag（v1.0.0）产出：
-          #   latest        —— 跟随最新正式版，compose 里固定用它即可
-          #   1.0.0 / 1.0 / 1 —— 语义化版本，用于可复现部署
-          #   v1.0.0        —— 与 git tag 完全一致，便于对照
-          # 手动触发的重跑只产出 edge 标签，避免覆盖 latest。
+          # 标签只由 release.yaml 的版本分类结果决定，不能自己判断 ref 前缀：
+          #   stable     → latest + 完整版本/次版本/主版本标签 + git tag
+          #   prerelease → 仅完整不可变版本标签（不得更新 latest 或浮动版本）
+          #   edge       → 仅 edge（手动重跑）
           tags: |
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=ref,event=tag
-            type=edge
+            type=semver,pattern={{version}},enable=${{ inputs.channel == 'stable' || inputs.channel == 'prerelease' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ inputs.channel == 'stable' }}
+            type=semver,pattern={{major}},enable=${{ inputs.channel == 'stable' }}
+            type=ref,event=tag,enable=${{ inputs.channel == 'stable' || inputs.channel == 'prerelease' }}
+            type=raw,value=latest,enable=${{ inputs.channel == 'stable' }}
+            type=raw,value=edge,enable=${{ inputs.channel == 'edge' }}
 
       # 平台列表在这里归一化：同一份 platforms 既决定构建哪些二进制，
       # 也决定 buildx 构建哪些镜像，避免镜像平台与二进制平台不一致。

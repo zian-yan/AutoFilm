@@ -170,3 +170,5 @@ jobs:
         working-directory: autofilm/src/admin/assets
         run: npm run check
 
+      - name: Test release channel classifier
+        run: node --test .github/scripts/classify-release.test.mjs
