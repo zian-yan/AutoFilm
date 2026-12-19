@@ -13,10 +13,9 @@
 
 use std::{
     fs,
-    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -100,14 +99,22 @@ struct Inner {
     current: Option<MediaWarpConfig>,
     /// 尚未被 `finish()` 确认的回滚现场。
     undo: Option<Undo>,
+    /// 每次拉起进程递增；旧代次的后台监控不得覆盖新实例状态。
+    generation: u64,
+    health_token: Option<String>,
 }
 
 struct Undo {
+    files: Vec<FileUndo>,
+    previous: Option<MediaWarpConfig>,
+    previous_path: Option<PathBuf>,
+    previous_status: Status,
+}
+
+struct FileUndo {
     path: PathBuf,
     /// `None` 表示事务开始前文件不存在，回滚时应删除。
     bytes: Option<Vec<u8>>,
-    previous: Option<MediaWarpConfig>,
-    previous_applied: Option<String>,
 }
 
 /// 托管 MediaWarp 子进程的句柄。
@@ -117,10 +124,11 @@ pub struct Supervisor {
     inner: AsyncMutex<Inner>,
     /// 同步锁：HTTP 连接线程（同步）也能读取状态，不必进入异步运行时。
     status: Mutex<Status>,
+    me: Weak<Supervisor>,
 }
 
 impl Supervisor {
-    pub fn new(base_dir: PathBuf) -> Self {
+    pub fn new(base_dir: PathBuf) -> Arc<Self> {
         // 容器里 `config.yaml` 常以相对路径（config/config.yaml）传入，基准目录也会是
         // 相对的 `config`。此时写盘按主进程 cwd(`/`) 解析成 /config/mediawarp.yaml，
         // 而子进程 cwd 是 /config，同一个相对路径会被解析成
@@ -134,11 +142,12 @@ impl Supervisor {
                 .unwrap_or_else(|_| PathBuf::from("/"))
                 .join(&base_dir)
         };
-        Self {
+        Arc::new_cyclic(|me| Self {
             base_dir,
             inner: AsyncMutex::new(Inner::default()),
             status: Mutex::new(Status::default()),
-        }
+            me: me.clone(),
+        })
     }
 
     pub fn status(&self) -> Status {
@@ -264,6 +273,8 @@ impl Supervisor {
     /// AutoFilm 退出时优雅停止子进程，避免容器里留下孤儿进程。
     pub async fn shutdown(&self) {
         let mut inner = self.inner.lock().await;
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.health_token = None;
         if let Some(mut child) = inner.child.take() {
             stop_child(&mut child, 5).await;
         }
@@ -304,6 +315,7 @@ impl Supervisor {
 
         // 从这里开始串行化：重启期间任何其它保存或手动重启都会排队。
         let mut inner = self.inner.lock().await;
+        let status_before = self.status();
 
         // 回收已经退出的子进程；端口空出来后自然会被重新拉起。
         let mut exited = false;
@@ -325,26 +337,57 @@ impl Supervisor {
             config.enable && (force || needs_write || fingerprint_changed || !alive);
         let stop_needed = !config.enable && alive;
 
-        self.set_status(|status| {
-            status.enabled = config.enable;
-            status.port = config.port;
-            status.binary = config.binary.clone();
-            status.config_path = path.display().to_string();
-        });
-
         if !needs_write && !restart_needed && !stop_needed {
-            self.set_status(|status| status.file_in_sync = true);
+            let path_text = path.display().to_string();
+            self.set_status(|status| {
+                status.enabled = config.enable;
+                status.port = config.port;
+                status.binary = config.binary.clone();
+                status.config_path = path_text;
+                status.file_in_sync = true;
+            });
             return Ok(CommitReport {
                 changed: false,
                 note: "MediaWarp 配置未变化，未触发重启".to_string(),
             });
         }
 
+        let mut files = Vec::new();
+        if needs_write {
+            files.push(FileUndo {
+                path: path.clone(),
+                bytes: existing,
+            });
+        }
+        if let Some(previous_config) = inner.current.as_ref().filter(|_| inner.child.is_some()) {
+            let previous_path = self.resolve_path(&previous_config.config_path);
+            if previous_path != path {
+                self.check_paths(previous_config, &previous_path)?;
+                let bytes = match fs::read(&previous_path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(err) => {
+                        return Err(format!(
+                            "读取旧配置 {} 失败: {err}",
+                            previous_path.display()
+                        ));
+                    }
+                };
+                files.push(FileUndo {
+                    path: previous_path.clone(),
+                    bytes,
+                });
+            }
+        }
+        let previous_path = inner
+            .current
+            .as_ref()
+            .map(|old| self.resolve_path(&old.config_path));
         inner.undo = Some(Undo {
-            path: path.clone(),
-            bytes: existing,
+            files,
             previous: inner.current.clone(),
-            previous_applied,
+            previous_path,
+            previous_status: status_before,
         });
 
         // 步骤 1：先原子写盘（含 .bak 备份），新进程只会读到完整文件。
@@ -352,6 +395,10 @@ impl Supervisor {
             inner.undo = None;
             let message = format!("写入 {} 失败: {err}", path.display());
             self.set_status(|status| {
+                status.enabled = config.enable;
+                status.port = config.port;
+                status.binary = config.binary.clone();
+                status.config_path = path.display().to_string();
                 status.file_in_sync = false;
                 status.last_error = Some(message.clone());
                 status.phase = Phase::Failed;
@@ -361,11 +408,17 @@ impl Supervisor {
 
         // 步骤 2：关闭托管时只停进程，不做健康检查。
         if !config.enable {
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.health_token = None;
             if let Some(mut child) = inner.child.take() {
                 stop_child(&mut child, config.stop_timeout_secs).await;
             }
             inner.current = Some(config.clone());
             self.set_status(|status| {
+                status.enabled = false;
+                status.port = config.port;
+                status.binary = config.binary.clone();
+                status.config_path = path.display().to_string();
                 status.phase = Phase::Disabled;
                 status.pid = None;
                 status.healthy = false;
@@ -380,7 +433,13 @@ impl Supervisor {
         }
 
         // 步骤 3：优雅停旧进程。
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.health_token = None;
         self.set_status(|status| {
+            status.enabled = true;
+            status.port = config.port;
+            status.binary = config.binary.clone();
+            status.config_path = path.display().to_string();
             status.phase = Phase::Starting;
             status.pid = None;
             status.healthy = false;
@@ -391,7 +450,9 @@ impl Supervisor {
 
         // 步骤 4：拉起新进程 + 端口健康检查。
         let cwd = self.process_cwd();
-        let mut child = match spawn_process(config, &path, &cwd) {
+        let token = readiness_token();
+        inner.health_token = Some(token.clone());
+        let mut child = match spawn_process(config, &path, &cwd, &token) {
             Ok(child) => child,
             Err(err) => {
                 let message = format!(
@@ -403,9 +464,12 @@ impl Supervisor {
             }
         };
 
-        match wait_healthy(&mut child, config).await {
+        match wait_healthy(&mut child, config, &token).await {
             Ok(()) => {
                 let pid = child.id();
+                inner.generation = inner.generation.wrapping_add(1);
+                let generation = inner.generation;
+                inner.health_token = Some(token.clone());
                 inner.child = Some(child);
                 inner.current = Some(config.clone());
                 self.set_status(|status| {
@@ -418,6 +482,7 @@ impl Supervisor {
                     status.applied = Some(fingerprint.clone());
                     status.last_error = None;
                 });
+                self.spawn_health_monitor(generation, config.port, token);
                 info!(
                     pid = ?pid,
                     port = config.port,
@@ -444,70 +509,206 @@ impl Supervisor {
         }
     }
 
-    /// 还原生成文件、用旧配置尽力重新拉起进程，并把失败原因写进状态。
+    /// 还原本次触碰的全部文件，再用旧配置自己的路径拉起旧进程。
     async fn restore(&self, inner: &mut Inner, reason: &str) {
         let Some(undo) = inner.undo.take() else {
             return;
         };
-        let path = undo.path.clone();
-
-        match undo.bytes {
-            Some(bytes) => {
-                if let Err(err) = save_atomic_bytes(&path, &bytes) {
-                    warn!(path = %path.display(), error = %err, "回滚 MediaWarp 配置文件失败");
-                }
-            }
-            None => {
-                let _ = fs::remove_file(&path);
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.health_token = None;
+        let mut restored_files = true;
+        for file in undo.files.iter().rev() {
+            let result = match &file.bytes {
+                Some(bytes) => save_atomic_bytes(&file.path, bytes),
+                None => match fs::remove_file(&file.path) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                },
+            };
+            if let Err(err) = result {
+                restored_files = false;
+                warn!(path = %file.path.display(), error = %err, "回滚 MediaWarp 配置文件失败");
             }
         }
-
         if let Some(mut child) = inner.child.take() {
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
-
         let mut recovered = false;
-        if let Some(previous) = undo.previous.clone()
+        let mut recovery_error = None;
+        if restored_files
+            && let Some(previous) = undo.previous.clone()
             && previous.enable
         {
-            // 与正常路径共用同一个 cwd 计算，避免回滚时 MediaWarp 的相对 logs/
-            // 落到别处（两处各写一遍最容易漂移）。
+            let path = undo
+                .previous_path
+                .clone()
+                .unwrap_or_else(|| self.resolve_path(&previous.config_path));
+            let token = readiness_token();
             let cwd = self.process_cwd();
-            if let Ok(mut child) = spawn_process(&previous, &path, &cwd) {
-                if wait_healthy(&mut child, &previous).await.is_ok() {
-                    let pid = child.id();
-                    inner.child = Some(child);
-                    inner.current = Some(previous);
-                    recovered = true;
-                    self.set_status(|status| {
-                        status.phase = Phase::Running;
-                        status.pid = pid;
-                        status.healthy = true;
-                    });
-                    info!(pid = ?pid, "已按回滚前的配置重新拉起 MediaWarp");
-                } else {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
-                }
+            match spawn_process(&previous, &path, &cwd, &token) {
+                Ok(mut child) => match wait_healthy(&mut child, &previous, &token).await {
+                    Ok(()) => {
+                        let pid = child.id();
+                        inner.generation = inner.generation.wrapping_add(1);
+                        let generation = inner.generation;
+                        inner.health_token = Some(token.clone());
+                        inner.child = Some(child);
+                        inner.current = Some(previous.clone());
+                        recovered = true;
+                        self.set_status(|status| {
+                            *status = undo.previous_status.clone();
+                            status.phase = Phase::Running;
+                            status.pid = pid;
+                            status.healthy = true;
+                            status.file_in_sync = true;
+                            status.last_error = Some(reason.to_string());
+                        });
+                        self.spawn_health_monitor(generation, previous.port, token);
+                        info!(pid = ?pid, "已按回滚前的配置路径重新拉起 MediaWarp");
+                    }
+                    Err(message) => {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        recovery_error = Some(message);
+                    }
+                },
+                Err(err) => recovery_error = Some(err.to_string()),
             }
         }
+        if !recovered {
+            let mut previous_status = undo.previous_status.clone();
+            previous_status.enabled = undo.previous.as_ref().is_some_and(|c| c.enable);
+            previous_status.phase = if previous_status.enabled {
+                Phase::Failed
+            } else {
+                Phase::Disabled
+            };
+            previous_status.pid = None;
+            previous_status.healthy = false;
+            previous_status.file_in_sync = restored_files;
+            previous_status.last_error = Some(match recovery_error {
+                Some(err) => format!("{reason}；旧实例恢复失败：{err}"),
+                None => reason.to_string(),
+            });
+            self.set_status(|status| *status = previous_status);
+        }
+        inner.current = undo.previous;
+        warn!(error = %reason, recovered, restored_files, "MediaWarp 配置事务已回滚");
+    }
 
-        self.set_status(|status| {
-            status.applied = undo.previous_applied.clone();
-            status.file_in_sync = true;
-            status.last_error = Some(reason.to_string());
-            if !recovered {
-                status.phase = Phase::Failed;
-                status.pid = None;
-                status.healthy = false;
+    fn spawn_health_monitor(&self, generation: u64, port: u16, token: String) {
+        let Some(weak) = self.me.upgrade().map(|sup| Arc::downgrade(&sup)) else {
+            return;
+        };
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(2)).await;
+                let Some(sup) = weak.upgrade() else {
+                    break;
+                };
+                let mut inner = sup.inner.lock().await;
+                if inner.generation != generation {
+                    break;
+                }
+                let exited = match inner.child.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(status)) => Some(format!("MediaWarp 子进程已退出（{status}）")),
+                        Ok(None) => None,
+                        Err(err) => Some(format!("检查 MediaWarp 子进程失败: {err}")),
+                    },
+                    None => Some("MediaWarp 子进程句柄丢失".to_string()),
+                };
+                let failure = if let Some(message) = exited {
+                    Some(message)
+                } else if probe_ready(port, &token, Duration::from_millis(500))
+                    .await
+                    .is_err()
+                {
+                    Some("MediaWarp 就绪握手失败，进程可能已失联或端口被其它程序占用".to_string())
+                } else {
+                    None
+                };
+                if let Some(message) = failure {
+                    warn!(error = %message, "MediaWarp 后台健康检查失败");
+                    inner.generation = inner.generation.wrapping_add(1);
+                    inner.health_token = None;
+                    if let Some(mut child) = inner.child.take() {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                    }
+                    sup.set_status(|status| {
+                        status.phase = Phase::Failed;
+                        status.healthy = false;
+                        status.pid = None;
+                        status.last_error = Some(message);
+                    });
+                    break;
+                }
             }
         });
-        warn!(error = %reason, recovered, "MediaWarp 配置事务已回滚");
     }
 }
 
-fn spawn_process(config: &MediaWarpConfig, path: &Path, cwd: &Path) -> std::io::Result<Child> {
+const READINESS_TOKEN_ENV: &str = "AUTOFILM_MEDIAWARP_READY_TOKEN";
+const READINESS_PATH: &str = "/__autofilm/ready";
+
+fn readiness_token() -> String {
+    // 随机令牌随进程环境传递，不写入生成配置或日志。
+    use std::io::Read;
+    let mut bytes = [0u8; 24];
+    let mut rng = fs::File::open("/dev/urandom").ok();
+    let read_ok = rng
+        .as_mut()
+        .and_then(|f| f.read_exact(&mut bytes).ok())
+        .is_some();
+    if !read_ok {
+        // Windows 或没有 /dev/urandom 的环境退化为高熵时间 + pid；仍只在本机握手使用。
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seed = format!("{}-{nanos}-{}", std::process::id(), rand::random::<u64>());
+        let mut hasher = [0u8; 24];
+        for (i, b) in seed.bytes().enumerate() {
+            hasher[i % 24] = hasher[i % 24].wrapping_mul(31).wrapping_add(b);
+        }
+        bytes = hasher;
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn probe_ready(port: u16, token: &str, timeout_budget: Duration) -> Result<(), String> {
+    let url = format!("http://127.0.0.1:{port}{READINESS_PATH}");
+    let client = reqwest::Client::builder()
+        .timeout(timeout_budget)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = client
+        .get(url)
+        .header("X-AutoFilm-Readiness-Token", token)
+        .send()
+        .await
+        .map_err(|e| format!("无法连接 MediaWarp 就绪端点: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("MediaWarp 就绪端点返回 {}", response.status()));
+    }
+    let body = response.bytes().await.map_err(|e| e.to_string())?;
+    if body.as_ref() == b"ready" {
+        Ok(())
+    } else {
+        Err("端口监听者不是本次启动的 MediaWarp 实例（就绪令牌不匹配；请确认二进制版本支持托管握手）".to_string())
+    }
+}
+
+fn spawn_process(
+    config: &MediaWarpConfig,
+    path: &Path,
+    cwd: &Path,
+    token: &str,
+) -> std::io::Result<Child> {
     // 执行点的最后一道校验：即使有人绕过静态校验，也不允许把带路径的值直接 exec。
     if !config.allow_unsafe_paths && !super::config::is_safe_binary_name(&config.binary) {
         return Err(std::io::Error::new(
@@ -532,6 +733,7 @@ fn spawn_process(config: &MediaWarpConfig, path: &Path, cwd: &Path) -> std::io::
         .arg(config_path)
         .args(&config.extra_args)
         .current_dir(cwd)
+        .env(READINESS_TOKEN_ENV, token)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -568,14 +770,15 @@ async fn stop_child(child: &mut Child, grace_secs: u64) {
     }
 }
 
-/// 健康检查：进程未提前退出且 `127.0.0.1:<port>` 可连接即视为就绪。
-///
-/// 只探测 TCP 而不是发业务请求——上游 Emby/Jellyfin 可能恰好不可用，此时
-/// MediaWarp 返回 502 也仍属于「代理已正常监听」，不应误判成启动失败。
-async fn wait_healthy(child: &mut Child, config: &MediaWarpConfig) -> Result<(), String> {
+/// 健康检查：进程未提前退出，并且 127.0.0.1:<port> 返回本次启动的随机就绪令牌。
+/// 不再仅凭 TCP 可连接判断，避免把端口上的其他进程或旧实例误认为新实例。
+async fn wait_healthy(
+    child: &mut Child,
+    config: &MediaWarpConfig,
+    token: &str,
+) -> Result<(), String> {
     let budget = Duration::from_secs(config.startup_timeout_secs.clamp(1, 60));
     let started = Instant::now();
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
 
     loop {
         if let Ok(Some(exit)) = child.try_wait() {
@@ -584,21 +787,17 @@ async fn wait_healthy(child: &mut Child, config: &MediaWarpConfig) -> Result<(),
                 config.port
             ));
         }
-        if timeout(
-            Duration::from_millis(400),
-            tokio::net::TcpStream::connect(addr),
-        )
-        .await
-        .is_ok_and(|result| result.is_ok())
-        {
-            return Ok(());
-        }
-        if started.elapsed() >= budget {
-            return Err(format!(
-                "MediaWarp 在 {} 秒内未监听 127.0.0.1:{}，已回滚到上一次生效的配置",
-                budget.as_secs(),
-                config.port
-            ));
+        match probe_ready(config.port, token, Duration::from_millis(400)).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if started.elapsed() >= budget {
+                    return Err(format!(
+                        "MediaWarp 在 {} 秒内未完成实例就绪握手（端口 {}）：{err}；已回滚到上一次生效的配置",
+                        budget.as_secs(),
+                        config.port
+                    ));
+                }
+            }
         }
         sleep(Duration::from_millis(200)).await;
     }
