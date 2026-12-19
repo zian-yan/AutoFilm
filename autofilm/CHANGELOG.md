@@ -9,6 +9,27 @@
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-12-19
+
+### ⚠️ 破坏性变更
+
+- **[MediaWarp]**: 托管健康检查改为随机令牌握手；自定义 `mediawarp.binary` 需升级到支持 `GET /__autofilm/ready` 的版本。
+  > **迁移说明**: 随镜像发布的 MediaWarp 已支持；旧版自定义二进制会在启动握手超时后回滚。
+
+### ✨ 新增
+
+- **[Admin]**: `POST /api/run` 返回 `run_id`，`GET /api/runtime` 增加 `boot_id` 与 `task_runs` 运行记录。
+
+### 🐛 修复
+
+- **[Alist2Strm]**: 分页不完整、BDMV 子目录扫描失败或跳过时，同步清理可能误删本地 `.strm`；现保护相关输出并跳过不完整目录。
+- **[Alist2Strm]**: 生成、清理与 STRM 地址切换共享输出目录锁，避免并发改写。
+- **[Ani2Alist]**: 串行化同一 UrlTree 挂载点的并发更新，避免覆盖新增条目。
+- **[Admin]**: 以服务端运行记录显示任务状态，并修复保存快照、热重载锁定与配置提交门禁问题；短任务不再卡住运行按钮，保存或重载期间的新编辑不会丢失。
+- **[MediaWarp]**: 修复 `config_path` 变更失败回滚时无法按旧路径重启旧实例。
+- **[Plugin]**: 修复多字节 UTF-8 地址触发切片 panic 导致整批中止。
+- **[Release]**: 预发布和手动重跑不再更新 `latest` 或创建正式 Release。
+
 ## [4.0.0] - 2026-12-10
 
 > **升级须知（请务必先读）**
@@ -414,7 +435,8 @@
 
 <!-- 底部对比链接 -->
 
-[Unreleased]: https://github.com/zian-yan/AutoFilm/compare/v4.0.0...HEAD
+[Unreleased]: https://github.com/zian-yan/AutoFilm/compare/v4.0.1...HEAD
+[4.0.1]: https://github.com/zian-yan/AutoFilm/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/zian-yan/AutoFilm/compare/v3.6.3...v4.0.0
 [3.6.3]: https://github.com/zian-yan/AutoFilm/compare/v3.6.2...v3.6.3
 [3.6.2]: https://github.com/zian-yan/AutoFilm/compare/v3.6.1...v3.6.2
