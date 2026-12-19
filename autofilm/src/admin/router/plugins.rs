@@ -142,12 +142,25 @@ fn trigger(ctx: &AdminContext, request: &Request, dry_run: bool) -> Response {
         Err(response) => return response,
     };
 
+    let output_guard = match crate::output_lock::output_lock()
+        .try_acquire_dirs(targets.iter().map(|target| target.target_dir.clone()))
+    {
+        Some(guard) => guard,
+        None => {
+            return Response::json(
+                409,
+                &json!({ "message": "目标输出目录正在被生成任务或另一个 STRM 改写占用，请稍后重试" }),
+            );
+        }
+    };
+
     start(
         ctx,
         snapshot.config.strm_url_switch,
         targets,
         dry_run,
         task_ids.len(),
+        output_guard,
     )
 }
 
@@ -157,6 +170,7 @@ fn start(
     targets: Vec<RunTarget>,
     dry_run: bool,
     requested: usize,
+    output_guard: crate::output_lock::LeaseGuard,
 ) -> Response {
     let started_at = now_rfc3339();
     {
@@ -185,6 +199,7 @@ fn start(
     let state = Arc::clone(&ctx.plugin_runtime);
     ctx.handle.spawn(async move {
         let report = match tokio::task::spawn_blocking(move || {
+            let _guard = output_guard;
             plugin::strm_url_switch::execute(&config, &targets, dry_run)
         })
         .await

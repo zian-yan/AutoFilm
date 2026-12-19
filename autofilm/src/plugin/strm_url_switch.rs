@@ -532,7 +532,30 @@ fn process(
 }
 
 fn rewrite_job(job: &FileJob, pairs: &[(String, String)], dry_run: bool) -> FileOutcome {
-    match rewrite_file(&job.path, pairs, dry_run) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rewrite_file(&job.path, pairs, dry_run)
+    }));
+    match outcome {
+        Ok(Ok(result)) => rewrite_outcome(job, Ok(result)),
+        Ok(Err(err)) => FileOutcome {
+            task_index: job.task_index,
+            kind: OutcomeKind::Failed,
+            path: job.path.clone(),
+            change: None,
+            message: Some(err.to_string()),
+        },
+        Err(_) => FileOutcome {
+            task_index: job.task_index,
+            kind: OutcomeKind::Failed,
+            path: job.path.clone(),
+            change: None,
+            message: Some("处理文件时发生内部异常，已跳过该文件".to_string()),
+        },
+    }
+}
+
+fn rewrite_outcome(job: &FileJob, result: io::Result<Rewrite>) -> FileOutcome {
+    match result {
         Ok(Rewrite::Changed { from, to }) => FileOutcome {
             task_index: job.task_index,
             kind: OutcomeKind::Rewritten,
@@ -624,7 +647,9 @@ fn strip_prefix_url<'a>(url: &'a str, prefix: &str) -> Option<&'a str> {
     if prefix.is_empty() || url.len() < prefix.len() {
         return None;
     }
-    let (head, rest) = url.split_at(prefix.len());
+    // URL 可能包含中文路径；字节长度落在多字节字符内部只表示不匹配，不能切字符串。
+    let head = url.get(..prefix.len())?;
+    let rest = url.get(prefix.len()..)?;
     if !head.eq_ignore_ascii_case(prefix) {
         return None;
     }
@@ -729,6 +754,32 @@ mod tests {
             None
         );
         assert_eq!(strip_prefix_url("https://pan.example.com", ""), None);
+    }
+
+    #[test]
+    fn non_ascii_prefix_length_never_slices_inside_utf8() {
+        // 原实现按字节长度 split_at 会在多字节字符中间 panic；现在必须只判为不匹配。
+        assert_eq!(strip_prefix_url("http://a/中文", "http://a/中x"), None);
+        assert_eq!(
+            strip_prefix_url("http://a/中/路径", "http://a/中"),
+            Some("/路径")
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_file_fails_without_aborting_other_files() {
+        let dir = temp_dir("utf8");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("bad.strm"), [0xff, 0xfe, 0xfd]).unwrap();
+        fs::write(dir.join("good.strm"), "https://pan.example.com/d/good.mkv").unwrap();
+        let report = execute(&config(Direction::Lan), &[target(dir.clone())], false);
+        assert_eq!(report.failed_count, 1);
+        assert_eq!(report.rewritten_count, 1);
+        assert_eq!(
+            fs::read_to_string(dir.join("good.strm")).unwrap(),
+            "http://192.168.1.10:5244/d/good.mkv"
+        );
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
