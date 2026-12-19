@@ -141,6 +141,52 @@ impl<T: Persist> Store<T> {
         state.version
     }
 
+    /// 面板提交后若后续步骤失败，只撤销本次写入：版本和磁盘内容都没被别人改过才恢复。
+    /// 返回 true 表示业务配置已经恢复到提交前的值；false 表示外部修改已被保留。
+    pub fn rollback_if_unchanged(&self, written_version: u64, written: &T, previous: &T) -> bool
+    where
+        T: serde::Serialize,
+    {
+        let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
+        if state.version != written_version
+            || serde_json::to_value(&state.config).ok() != serde_json::to_value(written).ok()
+        {
+            return false;
+        }
+        if previous.persist(&self.path).is_err() {
+            return false;
+        }
+        state.config = previous.clone();
+        state.version += 1;
+        state.applied_mtime = file_mtime(&self.path);
+        state.applied_size = file_size(&self.path);
+        true
+    }
+
+    /// 文件/手动重载失败时只回退内存，不覆盖用户已写入磁盘的配置；水位不动，监听会重试。
+    pub fn restore_memory_if_unchanged(
+        &self,
+        written_version: u64,
+        written: &T,
+        previous: &T,
+    ) -> bool
+    where
+        T: serde::Serialize,
+    {
+        let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
+        if state.version != written_version
+            || serde_json::to_value(&state.config).ok() != serde_json::to_value(written).ok()
+        {
+            return false;
+        }
+        state.config = previous.clone();
+        state.version += 1;
+        // 内存回退后必须让监听重新看到磁盘差异（否则会把未应用的修改永久吞掉）。
+        state.applied_mtime = None;
+        state.applied_size = None;
+        true
+    }
+
     pub fn config_changed_on_disk(&self) -> bool {
         let current_mtime = file_mtime(&self.path);
         let current_size = file_size(&self.path);

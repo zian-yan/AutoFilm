@@ -50,10 +50,11 @@ pub(super) fn run_handler(ctx: &AdminContext, request: &Request) -> Response {
         );
     };
 
-    spawn_task(ctx, task);
+    let record = crate::task_state::queue(task.module, &task.id);
+    spawn_task(ctx, task, record.run_id);
     Response::json(
         202,
-        &json!({ "message": format!("已触发任务「{id}」，执行结果见日志") }),
+        &json!({ "message": format!("已触发任务「{id}」，执行结果见日志"), "run_id": record.run_id }),
     )
 }
 
@@ -81,13 +82,16 @@ pub(super) fn run_all_handler(ctx: &AdminContext, request: &Request) -> Response
     }
 
     let count = tasks.len();
+    let mut runs = serde_json::Map::new();
     for task in tasks {
-        spawn_task(ctx, task);
+        let record = crate::task_state::queue(task.module, &task.id);
+        runs.insert(record.key.clone(), json!(record.run_id));
+        spawn_task(ctx, task, record.run_id);
     }
 
     Response::json(
         202,
-        &json!({ "message": format!("已触发 {count} 个任务，执行结果见日志"), "count": count }),
+        &json!({ "message": format!("已触发 {count} 个任务，执行结果见日志"), "count": count, "runs": runs }),
     )
 }
 
@@ -120,9 +124,10 @@ pub(super) fn task_log_handler(request: &Request) -> Response {
             next_seq: 0,
             reset: true,
         });
-    let running = crate::schedule::running_tasks()
-        .iter()
-        .any(|item| item == &key);
+    let running = crate::task_state::is_active(&key)
+        || crate::schedule::running_tasks()
+            .iter()
+            .any(|item| item == &key);
 
     Response::json(
         200,
@@ -138,7 +143,7 @@ pub(super) fn task_log_handler(request: &Request) -> Response {
     )
 }
 
-pub(super) fn spawn_task(ctx: &AdminContext, task: RegisteredTask) {
+pub(super) fn spawn_task(ctx: &AdminContext, task: RegisteredTask, run_id: u64) {
     info!(
         module = task.module,
         task_id = %task.id,
@@ -150,8 +155,31 @@ pub(super) fn spawn_task(ctx: &AdminContext, task: RegisteredTask) {
     let slots = Arc::clone(&ctx.task_slots);
     ctx.handle.spawn(async move {
         let Ok(_permit) = slots.acquire_owned().await else {
+            crate::task_state::finish(
+                run_id,
+                crate::task_state::RunState::Cancelled,
+                Some("面板任务闸门已关闭".into()),
+            );
             return;
         };
-        (task.run)().await;
+        crate::task_state::mark_running(run_id);
+        let result =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe((task.run)())).await;
+        match result {
+            Ok(executed) => {
+                let state = if executed {
+                    crate::task_state::RunState::Finished
+                } else {
+                    crate::task_state::RunState::Cancelled
+                };
+                let error = (!executed).then(|| "本次触发已跳过，请查看任务日志".to_string());
+                crate::task_state::finish(run_id, state, error);
+            }
+            Err(_) => crate::task_state::finish(
+                run_id,
+                crate::task_state::RunState::Failed,
+                Some("任务执行异常中止，请查看日志".into()),
+            ),
+        }
     });
 }

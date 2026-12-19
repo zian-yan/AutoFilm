@@ -226,6 +226,15 @@ impl AdminContext {
             .is_some()
     }
 
+    /// 运行时状态中排队与执行中的任务；主配置内核和调度器共用一个事实来源。
+    pub fn running_json(&self) -> serde_json::Value {
+        let mut keys = schedule::running_tasks();
+        keys.extend(crate::task_state::active_keys());
+        keys.sort();
+        keys.dedup();
+        serde_json::to_value(keys).unwrap_or(serde_json::Value::Null)
+    }
+
     pub fn status_json(&self) -> serde_json::Value {
         let status = match self.status.lock() {
             Ok(status) => status.clone(),
@@ -295,15 +304,20 @@ impl AdminContext {
         serde_json::Value::Object(map)
     }
 
-    pub fn running_json(&self) -> serde_json::Value {
-        serde_json::to_value(schedule::running_tasks()).unwrap_or(serde_json::Value::Null)
-    }
-
     pub fn runtime_json(&self) -> serde_json::Value {
         let mut runtime = self.status_json();
         if let serde_json::Value::Object(map) = &mut runtime {
             map.insert("next_runs".to_string(), self.next_runs_json());
             map.insert("running".to_string(), self.running_json());
+            map.insert(
+                "boot_id".to_string(),
+                serde_json::Value::String(crate::task_state::boot_id()),
+            );
+            map.insert(
+                "task_runs".to_string(),
+                serde_json::to_value(crate::task_state::records())
+                    .unwrap_or(serde_json::Value::Null),
+            );
             map.insert("mediawarp".to_string(), self.mediawarp.status_json());
         }
         runtime
@@ -359,6 +373,7 @@ pub struct Runtime {
     pub ctx: Arc<AdminContext>,
     watcher: Option<WatcherHandle>,
     supervisor: Option<tokio::task::JoinHandle<()>>,
+    scheduler_gate: Arc<crate::dispatch::DispatchGate>,
 }
 
 impl Runtime {
@@ -373,6 +388,8 @@ impl Runtime {
             .await
             .map_err(|err| format!("初始化调度器失败: {err}"))?;
         let (mut scheduler, scheduled_count) = (scheduled.scheduler, scheduled.scheduled_count);
+        let scheduler_gate = scheduled.gate.clone();
+        scheduler_gate.open();
         let (runners, alist_clients) = (scheduled.runners, scheduled.alist_clients);
         scheduler
             .start()
@@ -403,7 +420,7 @@ impl Runtime {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
-        let mediawarp = Arc::new(Supervisor::new(mediawarp_base));
+        let mediawarp = Supervisor::new(mediawarp_base);
 
         let sessions = auth::SessionStore::load(
             Some(auth::SessionStore::path_for(web_config_path.as_path())),
@@ -471,13 +488,20 @@ impl Runtime {
             Err(err) => warn!(error = %err, "MediaWarp 初始化失败，可在面板修正后保存重试"),
         }
 
-        let supervisor = tokio::spawn(supervise(ctx.clone(), command_rx, Some(scheduler), tz));
+        let supervisor = tokio::spawn(supervise(
+            ctx.clone(),
+            command_rx,
+            Some(scheduler),
+            Some(scheduler_gate.clone()),
+            tz,
+        ));
 
         let watcher_ctx = ctx.clone();
         let runtime = Self {
             ctx,
             watcher: Some(spawn_watcher(watcher_ctx)),
             supervisor: Some(supervisor),
+            scheduler_gate,
         };
 
         Ok((runtime, scheduled_count))
@@ -492,6 +516,7 @@ impl Runtime {
     }
 
     pub async fn shutdown(&mut self) {
+        self.scheduler_gate.close();
         if let Some(mut watcher) = self.watcher.take() {
             watcher.stop();
         }
@@ -526,6 +551,7 @@ async fn supervise(
     ctx: Arc<AdminContext>,
     mut commands: mpsc::Receiver<AdminCommand>,
     mut current: Option<JobScheduler>,
+    mut current_gate: Option<Arc<crate::dispatch::DispatchGate>>,
     tz: chrono_tz::Tz,
 ) {
     while let Some(command) = commands.recv().await {
@@ -536,7 +562,16 @@ async fn supervise(
                 expected_version,
                 reply,
             } => {
-                let outcome = apply(&ctx, &mut current, tz, config, source, expected_version).await;
+                let outcome = apply_with_gate(
+                    &ctx,
+                    &mut current,
+                    &mut current_gate,
+                    tz,
+                    config,
+                    source,
+                    expected_version,
+                )
+                .await;
                 let _ = reply.send(outcome);
             }
             AdminCommand::ApplyWeb {
@@ -554,6 +589,9 @@ async fn supervise(
                 let _ = reply.send(outcome.map(|report| report.note));
             }
             AdminCommand::Shutdown { reply } => {
+                if let Some(gate) = current_gate.take() {
+                    gate.close();
+                }
                 if let Some(mut scheduler) = current.take()
                     && let Err(err) = scheduler.shutdown().await
                 {
@@ -565,14 +603,40 @@ async fn supervise(
         }
     }
 
+    if let Some(gate) = current_gate.take() {
+        gate.close();
+    }
     if let Some(mut scheduler) = current.take() {
         let _ = scheduler.shutdown().await;
     }
 }
 
+#[cfg(test)]
 async fn apply(
     ctx: &Arc<AdminContext>,
     current: &mut Option<JobScheduler>,
+    tz: chrono_tz::Tz,
+    config: Config,
+    source: ReloadSource,
+    expected_version: Option<u64>,
+) -> ApplyOutcome {
+    let mut gate = None;
+    apply_with_gate(
+        ctx,
+        current,
+        &mut gate,
+        tz,
+        config,
+        source,
+        expected_version,
+    )
+    .await
+}
+
+async fn apply_with_gate(
+    ctx: &Arc<AdminContext>,
+    current: &mut Option<JobScheduler>,
+    current_gate: &mut Option<Arc<crate::dispatch::DispatchGate>>,
     tz: chrono_tz::Tz,
     config: Config,
     source: ReloadSource,
@@ -587,32 +651,21 @@ async fn apply(
         return ApplyOutcome::Failed(message);
     }
 
-    let running = schedule::running_tasks();
+    let running = schedule::active_tasks();
     let current_value = serde_json::to_value(&ctx.store.snapshot().config);
     let next_value = serde_json::to_value(&config);
-    let mut locked_tasks = Vec::new();
+    let locked_tasks = Vec::new();
     let config = if running.is_empty() {
         config
     } else {
         match (current_value, next_value) {
-            (Ok(current), Ok(next)) if source == ReloadSource::Panel => {
+            (Ok(current), Ok(next)) => {
                 let changed = lock::changed_locked(&current, &next, &running);
                 if !changed.is_empty() {
-                    warn!(tasks = ?changed, "提交改动了运行中任务的配置，已拒绝");
+                    warn!(tasks = ?changed, "提交改动了活动任务的配置，已拒绝或等待重试");
                     return ApplyOutcome::Locked(changed);
                 }
                 config
-            }
-            (Ok(current), Ok(mut next)) => {
-                locked_tasks = lock::preserve_locked(&current, &mut next, &running);
-                match serde_json::from_value::<Config>(next) {
-                    Ok(restored) => restored,
-                    Err(err) => {
-                        let message = format!("恢复运行中任务配置失败: {err}");
-                        record_failure(ctx, message.clone(), source);
-                        return ApplyOutcome::Failed(message);
-                    }
-                }
             }
             _ => {
                 warn!("配置序列化失败，本次跳过运行中任务保护");
@@ -628,9 +681,16 @@ async fn apply(
         return ApplyOutcome::Rejected(issues);
     }
 
+    // 先暂停旧调度器派发：事务失败时不会留下新任务已生成/删除文件的副作用。
+    // 旧调度器门禁由 pause 负责在失败时自动恢复；只有成功时才由新门禁替换。
+    let pause = current_gate.take().map(crate::dispatch::GatePause::new);
+
     let scheduled = match schedule::create_scheduler(config.clone(), tz).await {
         Ok(result) => result,
         Err(err) => {
+            if let Some(pause) = pause {
+                *current_gate = Some(pause.into_gate());
+            }
             let message = format!("构建调度任务失败: {err}");
             record_failure(ctx, message.clone(), source);
             return ApplyOutcome::Failed(message);
@@ -638,32 +698,27 @@ async fn apply(
     };
     let (mut scheduler, scheduled_count) = (scheduled.scheduler, scheduled.scheduled_count);
     let (runners_next, alist_clients_next) = (scheduled.runners, scheduled.alist_clients);
+    let new_gate = scheduled.gate.clone();
 
     if let Err(err) = scheduler.start().await {
+        let _ = scheduler.shutdown().await;
+        if let Some(pause) = pause {
+            *current_gate = Some(pause.into_gate());
+        }
         let message = format!("启动新调度器失败: {err}");
         record_failure(ctx, message.clone(), source);
         return ApplyOutcome::Failed(message);
     }
 
-    let mut mediawarp_note: Option<String> = None;
-    match ctx.mediawarp.commit(&config.mediawarp).await {
-        Ok(report) if report.changed => mediawarp_note = Some(report.note),
-        Ok(_) => {}
-        Err(message) => {
-            let _ = scheduler.shutdown().await;
-            record_failure(ctx, message.clone(), source);
-            return ApplyOutcome::Failed(message);
-        }
-    }
-
-    // 面板保存走 CAS：版本比对与写盘在同一临界区内，并发保存只有一个能成功。
+    let previous_config = ctx.store.snapshot().config;
+    let panel_save = source == ReloadSource::Panel;
+    // 面板保存先走 CAS 写盘，再做 MediaWarp 提交；文件监听来源已在磁盘上，直接采纳。
     let version = match (source, expected_version) {
         (ReloadSource::Panel, Some(expected)) => {
-            // 写盘里有 fs::copy 备份 + sync_all，挂载在 NAS/overlay 上可能是几百毫秒的
-            // 阻塞；放到 blocking 线程池执行，别占着 tokio worker（写锁语义保持不变）。
             let store = Arc::clone(&ctx.store);
+            let pending = config.clone();
             let applied =
-                tokio::task::spawn_blocking(move || store.apply_if_version(config, expected))
+                tokio::task::spawn_blocking(move || store.apply_if_version(pending, expected))
                     .await
                     .unwrap_or_else(|err| {
                         Err(ApplyError::Write(format!("配置写盘任务失败: {err}")))
@@ -671,9 +726,10 @@ async fn apply(
             match applied {
                 Ok(version) => version,
                 Err(ApplyError::Conflict(current)) => {
-                    warn!(expected, current, "业务配置版本已变化，本次保存被拒绝");
                     let _ = scheduler.shutdown().await;
-                    ctx.mediawarp.undo().await;
+                    if let Some(pause) = pause {
+                        *current_gate = Some(pause.into_gate());
+                    }
                     return ApplyOutcome::Conflict {
                         scope: "business",
                         version: current,
@@ -682,51 +738,99 @@ async fn apply(
                 Err(ApplyError::Write(err)) => {
                     let message = format!("写入业务配置文件失败: {err}");
                     let _ = scheduler.shutdown().await;
-                    ctx.mediawarp.undo().await;
+                    if let Some(pause) = pause {
+                        *current_gate = Some(pause.into_gate());
+                    }
                     record_failure(ctx, message.clone(), source);
                     return ApplyOutcome::Failed(message);
                 }
             }
         }
         (ReloadSource::Panel, None) => {
-            // 面板路径必须带版本号；缺了按「直接采纳」处理会静默覆盖别人的修改。
             let _ = scheduler.shutdown().await;
-            ctx.mediawarp.undo().await;
+            if let Some(pause) = pause {
+                *current_gate = Some(pause.into_gate());
+            }
             record_failure(ctx, "面板保存缺少 base_version".to_string(), source);
             return ApplyOutcome::Failed("面板保存缺少 base_version".to_string());
         }
-        _ => ctx.store.adopt(config),
+        _ => ctx.store.adopt(config.clone()),
     };
 
-    ctx.mediawarp.finish().await;
+    // MediaWarp 是最后的外部副作用。失败时面板路径补偿恢复业务文件；
+    // 只有磁盘与版本仍等于本次写入才恢复，不覆盖并发的外部编辑。
+    let mut mediawarp_note: Option<String> = None;
+    match ctx.mediawarp.commit(&config.mediawarp).await {
+        Ok(report) => {
+            ctx.mediawarp.finish().await;
+            if report.changed {
+                mediawarp_note = Some(report.note);
+            }
+        }
+        Err(message) => {
+            let _ = scheduler.shutdown().await;
+            ctx.mediawarp.undo().await;
+            if panel_save {
+                let store = Arc::clone(&ctx.store);
+                let written = config.clone();
+                let previous = previous_config.clone();
+                let restored = tokio::task::spawn_blocking(move || {
+                    store.rollback_if_unchanged(version, &written, &previous)
+                })
+                .await
+                .unwrap_or(false);
+                if !restored {
+                    warn!("业务配置未能安全补偿恢复（可能已有外部修改），将保留磁盘内容等待重载");
+                }
+            } else {
+                let store = Arc::clone(&ctx.store);
+                let written = config.clone();
+                let previous = previous_config.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.restore_memory_if_unchanged(version, &written, &previous)
+                })
+                .await;
+            }
+            if let Some(pause) = pause {
+                *current_gate = Some(pause.into_gate());
+            }
+            record_failure(ctx, message.clone(), source);
+            return ApplyOutcome::Failed(message);
+        }
+    }
 
     if let Some(mut previous_scheduler) = current.replace(scheduler)
         && let Err(err) = previous_scheduler.shutdown().await
     {
         warn!(error = %err, "关闭旧调度器时出错");
     }
-
     {
         let mut registry = ctx.runners.lock().unwrap_or_else(|err| err.into_inner());
         *registry = runners_next;
+        let keys = registry.keys();
+        crate::task_state::prune(&keys);
     }
     {
         let mut clients = ctx
             .alist_clients
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        // 客户端换了新配置，旧目录缓存可能对应已失效的凭据/地址，按 alist 失效。
         for alist_id in clients.keys() {
             ctx.browse_cache.invalidate_alist(alist_id);
         }
         *clients = alist_clients_next;
     }
+    if let Some(pause) = pause {
+        pause.commit();
+    }
+    *current_gate = Some(new_gate.clone());
+    new_gate.open();
 
     let warnings = if locked_tasks.is_empty() {
         Vec::new()
     } else {
         vec![format!(
-            "任务 {} 正在运行，其配置已保留为运行开始时的值；请等任务结束后再修改",
+            "任务 {} 正在运行，本次提交未应用；请等任务结束后再保存",
             locked_tasks.join("、")
         )]
     };
@@ -829,39 +933,16 @@ async fn apply_web(
         ServicePlan::Keep
     };
 
-    let service_changed = !matches!(plan, ServicePlan::Keep);
-    let previous_handle = {
-        let mut slot = ctx.web.lock().unwrap_or_else(|err| err.into_inner());
-        match plan {
-            ServicePlan::Keep => None,
-            ServicePlan::Stop => slot.take(),
-            ServicePlan::Switch { listener, listen } => {
-                match server::serve(ctx.clone(), listener, listen.clone()) {
-                    Ok(handle) => {
-                        let old = slot.replace(handle);
-                        info!(listen = %listen, "Web 管理面板监听地址已热切换");
-                        old
-                    }
-                    Err(err) => {
-                        let message = format!("启动新的面板监听失败: {err}");
-                        record_failure(ctx, message.clone(), source);
-                        return ApplyOutcome::Failed(message);
-                    }
-                }
-            }
-        }
-    };
-
+    // 写盘和版本比较通过前不切换现有监听；冲突或写失败时继续服务旧配置。
     let saved = match (source, expected_version) {
         (ReloadSource::Panel, Some(expected)) => {
-            // 与业务配置同理：web.yaml 也可能落在慢速挂载上，写盘移出 worker 线程。
             let store = Arc::clone(&ctx.web_store);
             let pending = web.clone();
             let applied =
                 tokio::task::spawn_blocking(move || store.apply_if_version(pending, expected))
                     .await
                     .unwrap_or_else(|err| {
-                        Err(ApplyError::Write(format!("面板配置写盘任务失败: {err}")))
+                        Err(ApplyError::Write(format!("配置写盘任务失败: {err}")))
                     });
             match applied {
                 Ok(version) => Ok(version),
@@ -874,21 +955,9 @@ async fn apply_web(
         (ReloadSource::Panel, None) => Err(SaveFailure::Message("缺少 base_version".to_string())),
         _ => Ok(ctx.web_store.adopt(web.clone())),
     };
-
     let version = match saved {
         Ok(version) => version,
         Err(failure) => {
-            if service_changed {
-                let abandoned = {
-                    let mut slot = ctx.web.lock().unwrap_or_else(|err| err.into_inner());
-                    let current = slot.take();
-                    *slot = previous_handle;
-                    current
-                };
-                if let Some(mut handle) = abandoned {
-                    handle.stop();
-                }
-            }
             return match failure {
                 SaveFailure::Conflict(version) => {
                     warn!(
@@ -908,6 +977,39 @@ async fn apply_web(
         }
     };
 
+    let previous_handle = {
+        let mut slot = ctx.web.lock().unwrap_or_else(|err| err.into_inner());
+        match plan {
+            ServicePlan::Keep => None,
+            ServicePlan::Stop => slot.take(),
+            ServicePlan::Switch { listener, listen } => {
+                match server::serve(ctx.clone(), listener, listen.clone()) {
+                    Ok(handle) => {
+                        let old = slot.replace(handle);
+                        info!(listen = %listen, "Web 管理面板监听地址已热切换");
+                        old
+                    }
+                    Err(err) => {
+                        drop(slot);
+                        let store = Arc::clone(&ctx.web_store);
+                        let written = web.clone();
+                        let old = previous.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if source == ReloadSource::Panel {
+                                store.rollback_if_unchanged(version, &written, &old)
+                            } else {
+                                store.restore_memory_if_unchanged(version, &written, &old)
+                            }
+                        })
+                        .await;
+                        let message = format!("启动新的面板监听失败: {err}");
+                        record_failure(ctx, message.clone(), source);
+                        return ApplyOutcome::Failed(message);
+                    }
+                }
+            }
+        }
+    };
     if let Some(mut handle) = previous_handle {
         handle.stop();
     }
@@ -1222,7 +1324,7 @@ alist2strm_tasks:
             )),
             plugin_runtime: Arc::new(Mutex::new(plugin::RuntimeState::default())),
             web: Mutex::new(None),
-            mediawarp: Arc::new(Supervisor::new(dir.to_path_buf())),
+            mediawarp: Supervisor::new(dir.to_path_buf()),
             guard: auth::LoginGuard::default(),
             sessions: auth::SessionStore::new(),
             auth_cache: RwLock::new(Arc::new(auth::AuthConfig::new(

@@ -22,7 +22,8 @@ pub const MODULE_ALIST2STRM: &str = "alist2strm";
 pub const MODULE_ANI2ALIST: &str = "ani2alist";
 pub const MODULE_LIBRARY_POSTER: &str = "library_poster";
 
-pub type RunFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// 任务体返回是否实际执行（被互斥锁跳过时返回 false，不计入成功执行）。
+pub type RunFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 pub type RunFn = Arc<dyn Fn() -> RunFuture + Send + Sync>;
 
@@ -86,6 +87,15 @@ pub fn running_tasks() -> Vec<String> {
     utils::running_keys()
 }
 
+/// 所有尚未结束的面板触发任务（排队与执行中），配置锁定必须覆盖两者。
+pub fn active_tasks() -> Vec<String> {
+    let mut keys = running_tasks();
+    keys.extend(crate::task_state::active_keys());
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 fn with_task_log(run: RunFn, key: String) -> RunFn {
     Arc::new(move || -> RunFuture {
         let future = run();
@@ -105,11 +115,13 @@ pub struct Scheduled {
     pub scheduled_count: usize,
     pub runners: RunRegistry,
     pub alist_clients: HashMap<String, (Arc<alist::Client>, String)>,
+    pub gate: Arc<crate::dispatch::DispatchGate>,
 }
 
 pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSchedulerError> {
     let scheduler = JobScheduler::new().await?;
     let registry = RunRegistry::default();
+    let gate = crate::dispatch::DispatchGate::new();
     let mut scheduled_count = 0usize;
 
     let alist_clients = utils::create_alist_clients(&config.alist).await;
@@ -153,16 +165,26 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
             let runner = runner.clone();
             let guard = guard.clone();
             let task_id = task_id.clone();
+            let gate = gate.clone();
             Arc::new(move || {
                 let runner = runner.clone();
                 let guard = guard.clone();
                 let task_id = task_id.clone();
+                let gate = gate.clone();
                 Box::pin(async move {
+                    let Some(_dispatch) = gate.begin() else {
+                        warn!(task_id = %task_id, "调度器已暂停派发，跳过本次执行");
+                        return false;
+                    };
                     let Some(_slot) = guard.try_acquire() else {
                         warn!("上一次任务仍在运行，跳过本次执行: {task_id}");
-                        return;
+                        return false;
                     };
                     match runner.run().await {
+                        Err(crate::alist2strm::Error::OutputBusy) => {
+                            warn!(task_id = %task_id, "输出目录正被 STRM 改写或其它生成任务占用，跳过本次执行");
+                            return false;
+                        }
                         Err(err) => {
                             error!("任务失败: {task_id}（{err}）");
                         }
@@ -195,6 +217,7 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
                             );
                         }
                     }
+                    true
                 })
             })
         };
@@ -204,20 +227,27 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
             let runner = runner.clone();
             let guard = guard.clone();
             let task_id = task_id.clone();
+            let gate = gate.clone();
             Arc::new(move |dir: String| {
                 let runner = runner.clone();
                 let guard = guard.clone();
                 let task_id = task_id.clone();
+                let gate = gate.clone();
                 Box::pin(async move {
+                    let Some(_dispatch) = gate.begin() else {
+                        warn!("调度器已暂停派发，跳过子树局部运行: {task_id}");
+                        return false;
+                    };
                     let Some(_slot) = guard.try_acquire() else {
                         warn!("上一次任务仍在运行，跳过子树局部运行: {task_id}");
-                        return;
+                        return false;
                     };
                     info!("子树局部运行开始: 任务 {task_id}，目录 {dir}");
                     match runner.run_dir(&dir).await {
                         Err(err) => error!("子树局部运行失败: {task_id}（{dir}）: {err}"),
                         Ok(_) => info!("子树局部运行完成: {task_id}（{dir}）"),
                     }
+                    true
                 })
             })
         };
@@ -233,7 +263,12 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
         if let Some(cron) = cron {
             info!(task_id = %task_id, cron = %cron, "添加 Alist2Strm 定时任务");
             scheduler
-                .add(Job::new_async_tz(cron, tz, move |_uuid, _lock| run())?)
+                .add(Job::new_async_tz(cron, tz, move |_uuid, _lock| {
+                    let run = run.clone();
+                    Box::pin(async move {
+                        let _ = run().await;
+                    })
+                })?)
                 .await?;
             alist2strm_scheduled_count += 1;
             scheduled_count += 1;
@@ -277,17 +312,23 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
             let runner = runner.clone();
             let guard = guard.clone();
             let task_id = task_id.clone();
+            let gate = gate.clone();
             Arc::new(move || {
                 let runner = runner.clone();
                 let guard = guard.clone();
                 let task_id = task_id.clone();
+                let gate = gate.clone();
                 Box::pin(async move {
+                    let Some(_dispatch) = gate.begin() else {
+                        warn!(task_id = %task_id, "调度器已暂停派发，跳过本次执行");
+                        return false;
+                    };
                     let Some(_slot) = guard.try_acquire() else {
                         warn!(
                             task_id = %task_id,
                             "上一次 Ani2Alist 任务仍在运行，跳过本次执行"
                         );
-                        return;
+                        return false;
                     };
                     info!(task_id = %task_id, "开始执行 Ani2Alist 任务");
                     match runner.run().await {
@@ -298,6 +339,7 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
                             info!(task_id = %task_id, "Ani2Alist 任务完成");
                         }
                     }
+                    true
                 })
             })
         };
@@ -313,7 +355,12 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
         if let Some(cron) = cron {
             info!(task_id = %task_id, cron = %cron, "添加 Ani2Alist 定时任务");
             scheduler
-                .add(Job::new_async_tz(cron, tz, move |_uuid, _lock| run())?)
+                .add(Job::new_async_tz(cron, tz, move |_uuid, _lock| {
+                    let run = run.clone();
+                    Box::pin(async move {
+                        let _ = run().await;
+                    })
+                })?)
                 .await?;
             ani2alist_scheduled_count += 1;
             scheduled_count += 1;
@@ -360,17 +407,23 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
             let runner = runner.clone();
             let guard = guard.clone();
             let task_id = task_id.clone();
+            let gate = gate.clone();
             Arc::new(move || {
                 let runner = runner.clone();
                 let guard = guard.clone();
                 let task_id = task_id.clone();
+                let gate = gate.clone();
                 Box::pin(async move {
+                    let Some(_dispatch) = gate.begin() else {
+                        warn!(task_id = %task_id, "调度器已暂停派发，跳过本次执行");
+                        return false;
+                    };
                     let Some(_slot) = guard.try_acquire() else {
                         warn!(
                             task_id = %task_id,
                             "上一次 LibraryPoster 任务仍在运行，跳过本次执行"
                         );
-                        return;
+                        return false;
                     };
                     info!(task_id = %task_id, "开始执行 LibraryPoster 任务");
                     match runner.run().await {
@@ -395,6 +448,7 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
                             );
                         }
                     }
+                    true
                 })
             })
         };
@@ -410,7 +464,12 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
         if let Some(cron) = cron {
             info!(task_id = %task_id, cron = %cron, "添加 LibraryPoster 定时任务");
             scheduler
-                .add(Job::new_async_tz(cron, tz, move |_uuid, _lock| run())?)
+                .add(Job::new_async_tz(cron, tz, move |_uuid, _lock| {
+                    let run = run.clone();
+                    Box::pin(async move {
+                        let _ = run().await;
+                    })
+                })?)
                 .await?;
             library_poster_scheduled_count += 1;
             scheduled_count += 1;
@@ -433,6 +492,7 @@ pub async fn create_scheduler(config: Config, tz: Tz) -> Result<Scheduled, JobSc
         scheduled_count,
         runners: registry,
         alist_clients,
+        gate,
     })
 }
 
@@ -444,7 +504,7 @@ mod tests {
         RegisteredTask {
             module,
             id: id.to_string(),
-            run: Arc::new(|| Box::pin(async {})),
+            run: Arc::new(|| Box::pin(async { true })),
             run_dir: None,
         }
     }

@@ -28,7 +28,9 @@ const state = {
   theme: 'dark',
   editorSnapshot: null,
   expanded: new Set(),
-  pending: new Set(),
+  /** 已提交但尚未被服务器运行记录确认终态的任务：key → run_id（响应前为 null）。 */
+  pending: new Map(),
+  bootId: null,
   pollTimer: null,
   pollKick: null,
 };
@@ -470,6 +472,7 @@ async function requestRun(module, id) {
   return fetchJson('/api/run', {
     method: 'POST',
     body: { module, id },
+    timeout: SAVE_REQUEST_TIMEOUT,
     headers: { 'X-AutoFilm-Request': '1' },
   });
 }
@@ -478,6 +481,7 @@ async function requestRunAll(module) {
   return fetchJson('/api/run-all', {
     method: 'POST',
     body: { module },
+    timeout: SAVE_REQUEST_TIMEOUT,
     headers: { 'X-AutoFilm-Request': '1' },
   });
 }
@@ -4327,12 +4331,74 @@ function openTaskLog(section, item) {
 function isRunning(key) {
   if (!key || key.endsWith(':')) return false;
   if (state.pending.has(key)) return true;
-  return ((state.runtime && state.runtime.running) || []).includes(key);
+  if (((state.runtime && state.runtime.running) || []).includes(key)) return true;
+  const record = taskRunRecord(key);
+  return Boolean(record && isActiveRunState(record.state));
+}
+
+function taskRunRecord(key) {
+  const runs = (state.runtime && state.runtime.task_runs) || [];
+  let latest = null;
+  for (const record of runs) {
+    if (record && record.key === key && (!latest || record.run_id > latest.run_id)) latest = record;
+  }
+  return latest;
+}
+
+function isActiveRunState(runState) {
+  return runState === 'queued' || runState === 'running';
+}
+
+/** 服务器终态或新 run_id 才能解除 pending；轮询次数与墙钟不再参与判断。 */
+function reconcilePendingRuns(runtime) {
+  if (!runtime) return;
+  if (runtime.boot_id) {
+    if (state.bootId && state.bootId !== runtime.boot_id) {
+      state.pending.clear();
+    }
+    state.bootId = runtime.boot_id;
+  }
+  const active = new Set(runtime.running || []);
+  const runs = runtime.task_runs;
+  // 若触发响应丢失，pending 永远没有 run_id：按该任务的服务器记录/活动列表收尾。
+  for (const [key, expectedRunId] of Array.from(state.pending)) {
+    if (expectedRunId != null) continue;
+    const record = taskRunRecord(key);
+    if (record && !isActiveRunState(record.state)) state.pending.delete(key);
+    else if (!record && !active.has(key)) {
+      state.pending.delete(key);
+    }
+  }
+  for (const [key, expectedRunId] of Array.from(state.pending)) {
+    if (expectedRunId == null) {
+      // 请求期间任务可能已完成并被服务端新运行替换；超时后放弃猜测，下一次运行会重新查询。
+      continue;
+    }
+    const record = taskRunRecord(key);
+    if (record && record.run_id === expectedRunId) {
+      if (!isActiveRunState(record.state)) {
+        state.pending.delete(key);
+      }
+      continue;
+    }
+    if (record && record.run_id > expectedRunId) {
+      state.pending.delete(key);
+      continue;
+    }
+    if (!record && (Array.isArray(runs) || !active.has(key))) {
+      // 终态记录已被配置变更清理，或任务已不在活动列表：不再永久禁用按钮。
+      state.pending.delete(key);
+      continue;
+    }
+    // 兼容缺少 task_runs 的旧服务；服务重启后由 boot_id 清理。
+    if (!Array.isArray(runs) && !active.has(key)) state.pending.delete(key);
+  }
 }
 
 function anyRunning() {
   if (state.pending.size) return true;
-  return ((state.runtime && state.runtime.running) || []).length > 0;
+  if (((state.runtime && state.runtime.running) || []).length > 0) return true;
+  return ((state.runtime && state.runtime.task_runs) || []).some((record) => isActiveRunState(record.state));
 }
 
 function syncRunButtons() {
@@ -4377,7 +4443,7 @@ async function runTask(section, item) {
     return;
   }
 
-  state.pending.add(key);
+  state.pending.set(key, null);
   syncRunButtons();
 
   try {
@@ -4388,7 +4454,16 @@ async function runTask(section, item) {
       toast('error', data.message || `触发失败（HTTP ${response.status}）`);
       return;
     }
+    if (Number.isFinite(data.run_id)) {
+      const latest = taskRunRecord(key);
+      if (latest && latest.run_id === data.run_id && !isActiveRunState(latest.state)) {
+        state.pending.delete(key);
+      } else {
+        state.pending.set(key, data.run_id);
+      }
+    }
     toast('ok', data.message || '已触发任务');
+    await pollRuntime();
     startPolling();
   } catch (err) {
     state.pending.delete(key);
@@ -4408,9 +4483,20 @@ async function runAll(section) {
     toast('ok', data.message || '已触发全部任务');
     const items = state.config[section.key] || [];
     for (const item of items) {
-      if (item.id) state.pending.add(`${section.module}:${item.id}`);
+      if (!item.id) continue;
+      const key = `${section.module}:${item.id}`;
+      const runId = data.runs && data.runs[key];
+      if (Number.isFinite(runId)) {
+        const latest = taskRunRecord(key);
+        if (latest && latest.run_id === runId && !isActiveRunState(latest.state)) {
+          state.pending.delete(key);
+        } else {
+          state.pending.set(key, runId);
+        }
+      }
     }
     syncRunButtons();
+    await pollRuntime();
     startPolling();
   } catch (err) {
     toast('error', `触发失败：${err.message}`);
@@ -4482,10 +4568,7 @@ async function pollRuntime() {
     notePollSuccess();
     state.runtime = data.runtime || {};
 
-    const running = state.runtime.running || [];
-    for (const key of Array.from(state.pending)) {
-      if (running.includes(key)) state.pending.delete(key);
-    }
+    reconcilePendingRuns(state.runtime);
     syncRuntimeUi();
 
     const versionChanged =
@@ -4501,16 +4584,6 @@ async function pollRuntime() {
     return false;
   }
 
-  if (state.pending.size) {
-    state.pendingTimer = (state.pendingTimer || 0) + 1;
-    if (state.pendingTimer * POLL_INTERVAL > 20000) {
-      state.pending.clear();
-      state.pendingTimer = 0;
-      syncRunButtons();
-    }
-  } else {
-    state.pendingTimer = 0;
-  }
 }
 
 
@@ -4684,6 +4757,12 @@ async function save() {
   setBusy(true);
   clearAlert();
 
+  // 请求期间表单仍可编辑：已保存基线必须取提交时的快照，不能响应回来后重新读取表单。
+  const businessSnapshot = businessDirty ? businessPayload() : null;
+  const webSnapshot = webDirty ? webPayload() : null;
+  const businessVersion = state.version;
+  const webVersion = state.webVersion;
+
   try {
     const notes = [];
     const okNotes = [];
@@ -4692,8 +4771,8 @@ async function save() {
 
     if (businessDirty) {
       const { response, data } = await requestSave({
-        base_version: state.version,
-        config: businessPayload(),
+        base_version: businessVersion,
+        config: deepClone(businessSnapshot),
       });
       if (!response.ok) {
         reportSaveFailure(response, data, '业务配置');
@@ -4701,15 +4780,15 @@ async function save() {
       }
       businessOk = true;
       state.version = data.version;
-      state.savedBusiness = JSON.stringify(businessPayload());
+      state.savedBusiness = JSON.stringify(businessSnapshot);
       notes.push(...((data.report && data.report.warnings) || []));
       okNotes.push(...((data.report && data.report.notes) || []));
     }
 
     if (webDirty) {
       const { response, data } = await requestSaveWeb({
-        base_version: state.webVersion,
-        web: webPayload(),
+        base_version: webVersion,
+        web: deepClone(webSnapshot),
       });
       if (!response.ok) {
         reportSaveFailure(response, data, '面板配置');
@@ -4717,13 +4796,17 @@ async function save() {
       }
       webOk = true;
       state.webVersion = data.version;
-      state.savedWeb = JSON.stringify(webPayload());
+      state.savedWeb = JSON.stringify(webSnapshot);
       notes.push(...((data.report && data.report.warnings) || []));
       okNotes.push(...((data.report && data.report.notes) || []));
     }
 
     syncDirty();
-    toast('ok', businessOk && webOk ? '两份配置已保存并实时生效' : '配置已保存并实时生效');
+    const stillDirty = JSON.stringify(businessPayload()) !== state.savedBusiness
+      || JSON.stringify(webPayload()) !== state.savedWeb;
+    toast('ok', stillDirty
+      ? '已保存提交时的改动；保存期间的新编辑尚未保存'
+      : businessOk && webOk ? '两份配置已保存并实时生效' : '配置已保存并实时生效');
     for (const note of okNotes) toast('ok', note);
     if (notes.length) {
       for (const note of notes) toast('warn', note);
@@ -4752,6 +4835,12 @@ async function save() {
 async function saveEditor() {
   const ok = await save();
   if (!ok) return;
+  // 弹窗打开时继续输入的内容仍属于草稿；保存成功不能关闭弹窗丢掉它们。
+  if (state.dirty) {
+    state.editorSnapshot = null;
+    syncDirty();
+    return;
+  }
   state.editorSnapshot = null;
   closeEditor();
 }

@@ -53,6 +53,7 @@ pub fn changed_locked(current: &Value, next: &Value, running: &[String]) -> Vec<
     changed
 }
 
+#[cfg(test)]
 pub fn preserve_locked(current: &Value, next: &mut Value, running: &[String]) -> Vec<String> {
     if running.is_empty() {
         return Vec::new();
