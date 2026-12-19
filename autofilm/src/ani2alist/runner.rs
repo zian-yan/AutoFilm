@@ -68,6 +68,16 @@ impl<T: TimeZone> Ani2Alist<T> {
     }
 
     pub async fn run(&self) -> Result<()> {
+        // 两个任务可能更新同一 UrlTree 挂载点；从读取到整树写回必须串行，
+        // 否则后写入者会用旧树覆盖前一个任务新增的条目。
+        let mount_key = format!(
+            "ani2alist:{}:{}",
+            self.client.base_url().as_str().trim_end_matches('/'),
+            normalize_mount_path(&self.config.target_dir)
+        );
+        let _mount_guard = crate::output_lock::output_lock()
+            .acquire_key(mount_key)
+            .await;
         let storage = self.storage_for_target().await?;
         let mut tree = Tree::parse(&url_structure_from_addition(&storage.addition));
 

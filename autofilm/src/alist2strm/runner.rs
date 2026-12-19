@@ -151,6 +151,11 @@ impl Alist2Strm {
     }
 
     async fn run_from(&self, scan_root: &str, subtree: bool) -> Result<RunSummary> {
+        let Some(_output_slot) =
+            crate::output_lock::output_lock().try_acquire_dirs([self.config.target_dir.clone()])
+        else {
+            return Err(Error::OutputBusy);
+        };
         let stats = Arc::new(RunStats::new());
         self.log_start();
         if subtree {
@@ -183,6 +188,7 @@ impl Alist2Strm {
         let mut time_skipped_dirs: Vec<String> = Vec::new();
         let mut dir_times: Vec<(PathBuf, DateTime<Utc>)> = Vec::new();
 
+        let mut incomplete_dirs: Vec<String> = Vec::new();
         self.collect_and_process_paths(
             context.clone(),
             scan_root,
@@ -190,6 +196,7 @@ impl Alist2Strm {
             &mut bdmv_collections,
             &mut unscanned_dirs,
             &mut time_skipped_dirs,
+            &mut incomplete_dirs,
             &mut dir_times,
         )
         .await?;
@@ -231,6 +238,7 @@ impl Alist2Strm {
                     processed_local_paths,
                     &unscanned_dirs,
                     &time_skipped_dirs,
+                    &incomplete_dirs,
                 )
                 .await?;
             } else {
@@ -239,6 +247,7 @@ impl Alist2Strm {
                     processed_local_paths,
                     &unscanned_dirs,
                     &time_skipped_dirs,
+                    &incomplete_dirs,
                 )
                 .await?;
             }
@@ -249,6 +258,7 @@ impl Alist2Strm {
 
             let mut failed_dirs = context.failed_dir_snapshot();
             failed_dirs.extend(unscanned_dirs.iter().cloned());
+            failed_dirs.extend(incomplete_dirs.iter().cloned());
             if let Err(err) = retry.replace(&failed_dirs).await {
                 warn!("写入待重扫记录失败: {err}");
             }
@@ -347,19 +357,22 @@ impl Alist2Strm {
         processed_local_paths: HashSet<PathBuf>,
         unscanned_dirs: &[String],
         time_skipped_dirs: &[String],
+        incomplete_dirs: &[String],
     ) -> Result<()> {
+        let incomplete = [unscanned_dirs, time_skipped_dirs, incomplete_dirs].concat();
         let mut excluded_prefixes = Vec::new();
+        let mut excluded_files = Vec::new();
 
-        if !unscanned_dirs.is_empty() {
+        if !incomplete.is_empty() {
             if self.config.flatten_mode {
                 warn!(
-                    failed_dir_count = unscanned_dirs.len(),
-                    "存在扫描失败的目录且启用了平铺模式，本轮跳过本地清理以避免误删"
+                    protected_dir_count = incomplete.len(),
+                    "存在未完整扫描的目录且启用了平铺模式，本轮跳过本地清理以避免误删"
                 );
                 return Ok(());
             }
 
-            excluded_prefixes = unscanned_dirs
+            excluded_prefixes = incomplete
                 .iter()
                 .filter_map(|dir| {
                     path::local_dir(
@@ -371,36 +384,18 @@ impl Alist2Strm {
                 })
                 .collect();
             warn!(
-                failed_dir_count = unscanned_dirs.len(),
+                protected_dir_count = incomplete.len(),
                 excluded_prefix_count = excluded_prefixes.len(),
-                "存在扫描失败的目录，已排除对应本地子树后执行清理"
+                "存在失败、跳过或分页不完整的目录，已排除对应本地子树后执行清理"
             );
-        }
-
-        if !time_skipped_dirs.is_empty() {
-            let extra: Vec<PathBuf> = time_skipped_dirs
-                .iter()
-                .filter_map(|dir| {
-                    path::local_dir(
-                        &self.config.source_dir,
-                        &self.config.target_dir,
-                        dir,
-                        self.config.flatten_mode,
-                    )
-                })
-                .collect();
-            debug!(
-                skipped_dir_count = time_skipped_dirs.len(),
-                excluded_prefix_count = extra.len(),
-                "目录时间未变化的子树已排除，不参与本轮清理"
-            );
-            excluded_prefixes.extend(extra);
+            self.exclude_bdmv_outputs(&incomplete, &mut excluded_files);
         }
 
         self.cleanup_local_files(
             context,
             processed_local_paths,
             &excluded_prefixes,
+            &excluded_files,
             &self.config.target_dir,
         )
         .await
@@ -410,10 +405,15 @@ impl Alist2Strm {
         &self,
         unscanned_dirs: &[String],
         time_skipped_dirs: &[String],
-    ) -> Vec<PathBuf> {
-        unscanned_dirs
+        incomplete_dirs: &[String],
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let incomplete: Vec<&String> = unscanned_dirs
             .iter()
             .chain(time_skipped_dirs.iter())
+            .chain(incomplete_dirs.iter())
+            .collect();
+        let prefixes = incomplete
+            .iter()
             .filter_map(|dir| {
                 path::local_dir(
                     &self.config.source_dir,
@@ -422,7 +422,40 @@ impl Alist2Strm {
                     self.config.flatten_mode,
                 )
             })
-            .collect()
+            .collect::<Vec<_>>();
+        let owned: Vec<String> = incomplete.into_iter().cloned().collect();
+        let mut files = Vec::new();
+        self.exclude_bdmv_outputs(&owned, &mut files);
+        (prefixes, files)
+    }
+
+    /// BDMV 主片指针生成在 BDMV 根目录的上一级，不在被跳过/失败子目录的本地范围内。
+    /// 保护它的精确输出路径（及平铺模式的标题文件），以免扫描树不完整时把仍存在的主片删掉。
+    fn exclude_bdmv_outputs(&self, incomplete: &[String], excluded: &mut Vec<PathBuf>) {
+        for dir in incomplete {
+            let Some(index) = dir
+                .find("/BDMV/")
+                .or_else(|| dir.strip_suffix("/BDMV").map(|s| s.len()))
+            else {
+                continue;
+            };
+            let root = &dir[..index];
+            if root.is_empty() {
+                continue;
+            }
+            let dummy = format!("{root}/BDMV/STREAM/main.m2ts");
+            let target = path::local_path(
+                &dummy,
+                "main.m2ts",
+                &self.config.source_dir,
+                &self.config.target_dir,
+                self.config.flatten_mode,
+                Some(root),
+                &self.strm_exts,
+                &HashSet::new(),
+            );
+            excluded.push(target);
+        }
     }
 
     async fn cleanup_subtree(
@@ -432,6 +465,7 @@ impl Alist2Strm {
         processed_local_paths: HashSet<PathBuf>,
         unscanned_dirs: &[String],
         time_skipped_dirs: &[String],
+        incomplete_dirs: &[String],
     ) -> Result<()> {
         if self.config.flatten_mode {
             warn!("平铺模式无法限定子树边界，局部运行跳过清理");
@@ -468,11 +502,13 @@ impl Alist2Strm {
             return Ok(());
         }
 
-        let excluded_prefixes = self.excluded_prefixes(unscanned_dirs, time_skipped_dirs);
+        let (excluded_prefixes, excluded_files) =
+            self.excluded_prefixes(unscanned_dirs, time_skipped_dirs, incomplete_dirs);
         self.cleanup_local_files(
             context,
             processed_local_paths,
             &excluded_prefixes,
+            &excluded_files,
             &local_root,
         )
         .await
@@ -553,6 +589,7 @@ impl Alist2Strm {
         bdmv_collections: &mut HashMap<String, Vec<(String, ObjResp)>>,
         unscanned_dirs: &mut Vec<String>,
         time_skipped_dirs: &mut Vec<String>,
+        incomplete_dirs: &mut Vec<String>,
         dir_times: &mut Vec<(PathBuf, DateTime<Utc>)>,
     ) -> Result<()> {
         let root_force =
@@ -584,8 +621,8 @@ impl Alist2Strm {
                 continue;
             }
             info!("读取目录: {dir_path}");
-            let content = match list_all_entries(&context.client, &dir_path).await {
-                Ok(content) => content,
+            let (content, complete) = match list_all_entries(&context.client, &dir_path).await {
+                Ok((content, complete)) => (content, complete),
                 Err(err) => {
                     RunStats::inc(&context.stats.failed_dir_count);
                     unscanned_dirs.push(dir_path.clone());
@@ -594,6 +631,14 @@ impl Alist2Strm {
                     continue;
                 }
             };
+            if !complete {
+                RunStats::inc(&context.stats.failed_dir_count);
+                incomplete_dirs.push(dir_path.clone());
+                context.note_failed_dir(&dir_path);
+                warn!("分页结果不完整，本轮跳过该目录并保留本地文件: {dir_path}");
+                // 部分页不能作为 BDMV 主片候选集：先跳过整目录，等待下次强制重扫。
+                continue;
+            }
             RunStats::inc(&context.stats.scanned_dir_count);
             debug!(
                 task_id = %self.config.id,
@@ -955,6 +1000,7 @@ impl Alist2Strm {
         context: &RunContext,
         processed_local_paths: HashSet<PathBuf>,
         excluded_prefixes: &[PathBuf],
+        excluded_files: &[PathBuf],
         local_root: &Path,
     ) -> Result<()> {
         info!("检查目录: {}", local_root.display());
@@ -967,6 +1013,7 @@ impl Alist2Strm {
                     .iter()
                     .any(|prefix| path.starts_with(prefix))
             })
+            .filter(|path| !excluded_files.contains(path))
             .cloned()
             .collect::<HashSet<_>>();
 
@@ -1148,13 +1195,14 @@ fn remote_is_under(path: &str, root: &str) -> bool {
 
 const MAX_LIST_PAGES: i32 = 512;
 
-async fn list_all_entries(client: &Client, dir_path: &str) -> Result<Vec<ObjLabelResp>> {
+async fn list_all_entries(client: &Client, dir_path: &str) -> Result<(Vec<ObjLabelResp>, bool)> {
     let first = client.fs_list(FsListReq::all_refreshed(dir_path)).await?;
     let mut entries = first.content;
     let total = first.total.max(0) as usize;
-    let has_more = first.has_more.unwrap_or(entries.len() < total);
-    if !has_more && entries.len() >= total {
-        return Ok(entries);
+    let more = first.has_more.unwrap_or(entries.len() < total);
+    let total_valid = first.total >= 0 && entries.len() <= total;
+    if total_valid && !more && entries.len() == total {
+        return Ok((entries, true));
     }
 
     let page_size = match first.per_page.unwrap_or(0) {
@@ -1162,11 +1210,21 @@ async fn list_all_entries(client: &Client, dir_path: &str) -> Result<Vec<ObjLabe
         _ => match i32::try_from(entries.len()) {
             Ok(size) if size > 0 => size,
             _ => {
-                debug!(dir_path, total, "服务端未给出分页大小，无法补齐剩余条目");
-                return Ok(entries);
+                debug!(dir_path, total, "服务端未给出分页大小，无法确认分页完整");
+                return Ok((entries, false));
             }
         },
     };
+    // total 必须能由整页容量容纳，否则服务端分页元数据自相矛盾。
+    let Some(page_capacity) = total
+        .checked_add(page_size as usize - 1)
+        .map(|n| n / page_size as usize)
+    else {
+        return Ok((entries, false));
+    };
+    if page_capacity == 0 || page_capacity > MAX_LIST_PAGES as usize {
+        return Ok((entries, false));
+    }
 
     let mut seen: HashSet<String> = entries
         .iter()
@@ -1175,9 +1233,10 @@ async fn list_all_entries(client: &Client, dir_path: &str) -> Result<Vec<ObjLabe
     let mut page = 1;
     loop {
         page += 1;
-        if page > MAX_LIST_PAGES {
+        if page > MAX_LIST_PAGES || page as usize > page_capacity {
             warn!(dir_path, "列目录页数超过上限，已停止翻页");
-            break;
+            let complete = total_valid && entries.len() == total;
+            return Ok((entries, complete));
         }
         let resp = client
             .fs_list(FsListReq {
@@ -1189,18 +1248,25 @@ async fn list_all_entries(client: &Client, dir_path: &str) -> Result<Vec<ObjLabe
             })
             .await?;
 
-        let more = resp.has_more.unwrap_or(true);
+        let resp_more = resp.has_more.unwrap_or(true);
         let before = entries.len();
         for item in resp.content {
             if seen.insert(item.object.name.clone()) {
                 entries.push(item);
             }
         }
-        if entries.len() == before || !more || entries.len() >= total {
-            break;
+        if entries.len() == before {
+            return Ok((entries, false));
+        }
+        if !resp_more {
+            let complete = total_valid && entries.len() == total;
+            return Ok((entries, complete));
+        }
+        if entries.len() >= total {
+            // 服务端仍称有更多页，声明的总数与实际进度矛盾，不能据此清理。
+            return Ok((entries, false));
         }
     }
-    Ok(entries)
 }
 
 async fn local_dir_covers(local_dir: &Path, remote_modified: DateTime<Utc>) -> bool {
@@ -2038,9 +2104,10 @@ mod tests {
         });
 
         let client = Client::new(format!("http://{addr}")).unwrap();
-        let entries = list_all_entries(&client, "/media")
+        let (entries, complete) = list_all_entries(&client, "/media")
             .await
             .expect("分页应成功");
+        assert!(complete, "正常分页应确认完整");
         assert_eq!(
             entries
                 .iter()
@@ -2061,6 +2128,155 @@ mod tests {
             "后续页读同一份缓存即可: {}",
             bodies[1]
         );
+    }
+
+    #[tokio::test]
+    async fn incomplete_pagination_is_not_authoritative_for_cleanup() {
+        use tokio::io::AsyncWriteExt;
+        // 第一页只有 a，total=3 且 per_page=2；第二页重复第一页且仍称有更多。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = read_http_body(&mut socket).await;
+                let payload = serde_json::json!({
+                    "code": 200, "message": "success",
+                    "data": {
+                        "content": [{
+                            "name": "a.mkv", "size": 1, "is_dir": false,
+                            "modified": "2024-01-01T00:00:00Z",
+                            "created": "2024-01-01T00:00:00Z",
+                            "sign": "", "thumb": "", "type": 0, "hashinfo": ""
+                        }],
+                        "total": 3, "has_more": true, "page": 1, "per_page": 2,
+                        "readme": "", "header": "", "write": true, "provider": "Local"
+                    }
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+        });
+        let client = Client::new(format!("http://{addr}")).unwrap();
+        let (entries, complete) = list_all_entries(&client, "/media")
+            .await
+            .expect("已知页仍返回");
+        assert_eq!(entries.len(), 1);
+        assert!(!complete, "重复页不能作为完整扫描依据");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_page_size_marks_scan_incomplete() {
+        use tokio::io::AsyncWriteExt;
+        // 无可用页大小时客户端会按第一页条目数补页，但服务端 total 不一致，不能作为完整依据。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_body(&mut socket).await;
+            let payload = serde_json::json!({
+                "code": 200, "message": "success",
+                "data": {
+                    "content": [],
+                    "total": 3, "has_more": true, "page": 1, "per_page": 0,
+                    "readme": "", "header": "", "write": true, "provider": "Local"
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            // 客户端读完响应前不要关闭连接；Windows 上立即关闭可能触发 RST 丢失响应。
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let client = Client::new(format!("http://{addr}")).unwrap();
+        let result = list_all_entries(&client, "/media").await;
+        server.await.unwrap();
+        let (entries, complete) = result.unwrap();
+        assert!(entries.is_empty());
+        assert!(!complete, "缺少可用页大小无法补页时必须标记不完整");
+    }
+
+    #[tokio::test]
+    async fn incomplete_bdmv_subdir_preserves_parent_movie_pointer() {
+        let root = std::env::temp_dir().join(format!(
+            "autofilm-bdmv-protect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = root.join("target");
+        let movie_dir = target.join("movies").join("Movie");
+        fs::create_dir_all(&movie_dir).await.unwrap();
+        let pointer = runner_local_bdmv_pointer(&target, "/movies", "/movies/Movie");
+        fs::create_dir_all(pointer.parent().unwrap()).await.unwrap();
+        let stale = movie_dir.join("old.strm");
+        let nested = movie_dir.join("BDMV").join("STREAM");
+        fs::create_dir_all(&nested).await.unwrap();
+        fs::write(nested.join("main.m2ts"), b"fake").await.unwrap();
+        fs::write(&pointer, "http://example.invalid/movie")
+            .await
+            .unwrap();
+        fs::write(&stale, "http://example.invalid/old")
+            .await
+            .unwrap();
+
+        let mut config = test_config(target);
+        config.source_dir = "/movies".to_string();
+        config.flatten_mode = false;
+        let runner = Alist2Strm::new(
+            config,
+            test_settings(),
+            Arc::new(Client::new("http://127.0.0.1:5244").unwrap()),
+            "http://127.0.0.1:5244".into(),
+        );
+        let mut context = test_context();
+        context.process_exts = HashSet::from([".m2ts".to_string()]);
+        let context = Arc::new(context);
+
+        runner
+            .cleanup_after_scan(
+                &context,
+                HashSet::new(),
+                &["/movies/Movie/BDMV/STREAM".to_string()],
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            fs::try_exists(&pointer).await.unwrap(),
+            "BDMV 子目录未完整扫描时，主片输出在上级也必须保留"
+        );
+        assert!(
+            !fs::try_exists(&stale).await.unwrap(),
+            "已扫描上级的过期普通文件仍可清理"
+        );
+        fs::remove_dir_all(&root).await.ok();
+    }
+
+    fn runner_local_bdmv_pointer(target: &Path, source: &str, root: &str) -> PathBuf {
+        let dummy = format!("{root}/BDMV/STREAM/main.m2ts");
+        path::local_path(
+            &dummy,
+            "main.m2ts",
+            source,
+            target,
+            false,
+            Some(root),
+            &HashSet::from([".m2ts".to_string()]),
+            &HashSet::new(),
+        )
     }
 
     async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
@@ -2219,7 +2435,7 @@ mod tests {
         let processed: StdHashSet<PathBuf> = StdHashSet::from([kept.clone()]);
 
         runner
-            .cleanup_local_files(&context, processed, &[], &subtree)
+            .cleanup_local_files(&context, processed, &[], &[], &subtree)
             .await
             .unwrap();
 
@@ -2319,6 +2535,7 @@ mod tests {
         let mut bdmv = HashMap::new();
         let mut unscanned = Vec::new();
         let mut time_skipped = Vec::new();
+        let mut incomplete = Vec::new();
         let mut dir_times = Vec::new();
         runner
             .collect_and_process_paths(
@@ -2328,6 +2545,7 @@ mod tests {
                 &mut bdmv,
                 &mut unscanned,
                 &mut time_skipped,
+                &mut incomplete,
                 &mut dir_times,
             )
             .await

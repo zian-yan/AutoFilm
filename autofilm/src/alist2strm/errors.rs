@@ -25,4 +25,6 @@ pub enum Error {
     UnsafeLocalPath { path: PathBuf },
     #[error("远端路径不在任务扫描目录内: {path}")]
     UnsafeRemotePath { path: String },
+    #[error("输出目录正被另一个生成或 STRM 改写任务占用，已跳过本次运行")]
+    OutputBusy,
 }
