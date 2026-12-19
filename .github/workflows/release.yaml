@@ -77,8 +77,6 @@ jobs:
       # 未找到对应章节时回退为根据 Git 提交记录自动生成。
       - name: Generate Release Body
         id: release_body
-        env:
-          RELEASE_CHANNEL: ${{ needs.classify.outputs.channel }}
         run: |
           set -euo pipefail
 
@@ -191,28 +189,6 @@ jobs:
             BODY="${BODY}**完整更新记录**: https://github.com/${{ github.repository }}/compare/${PREVIOUS_TAG}...${TAG_NAME}"
           fi
 
-          # 镜像标签说明与 compose 示例。
-          # compose.yaml 里已经写死 :latest（正式版通道），这里不再做 tag 替换——
-          # 之前的实现会把示例改写成 :main，用户照着复制会拉到一个分支开发镜像。
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          VERSION="${TAG_NAME#v}"
-          MINOR="${VERSION%.*}"
-          MAJOR="${MINOR%%.*}"
-
-          BODY="${BODY}"$'\n\n'"### 🐳 Docker 镜像"$'\n\n'
-          if [ "${RELEASE_CHANNEL}" = "prerelease" ]; then
-            BODY="${BODY}本次预发布仅提供不可变版本标签 \`${IMAGE}:${VERSION}\`（不会更新 \`latest\` 或主/次版本标签）。"
-          else
-            BODY="${BODY}本次发布 \`${IMAGE}:latest\`（始终指向最新正式版）。需要可复现部署时改用固定版本标签：\`${IMAGE}:${VERSION}\`、\`${IMAGE}:${MINOR}\`、\`${IMAGE}:${MAJOR}\`。"
-          fi
-          BODY="${BODY}"$'\n\n'"发布产物只提供 Docker 镜像，不再提供独立二进制压缩包；需要裸二进制时请按 README 从源码构建。"
-
-          COMPOSE_CONTENT=$(cat autofilm/docker/compose.yaml)
-          BODY="${BODY}"$'\n\n'"### 📦 Docker Compose 配置示例"$'\n\n'"\`\`\`yaml"$'\n'"${COMPOSE_CONTENT}"$'\n'"\`\`\`"
-
-          # 添加 config.yaml 配置示例
-          CONFIG_CONTENT=$(cat autofilm/config/config.example.yaml)
-          BODY="${BODY}"$'\n\n### ⚙️ config.yaml 配置示例\n\n```yaml\n'"${CONFIG_CONTENT}"$'\n```'
 
           # 使用 heredoc 写入多行输出
           {
